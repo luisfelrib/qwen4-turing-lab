@@ -17,7 +17,18 @@ make chat    # terminal chat — starts and stops the local server for you
 
 *Real `make chat` session at 128K context on the 6 GB GTX 1660 SUPER (warm page cache; model-load wait trimmed, token streaming is real time).*
 
-Prerequisites (Ubuntu/Debian): `sudo apt install -y cmake ninja-build nvidia-cuda-toolkit libcurl4-openssl-dev`. Prefer a browser? `make web` opens the built-in Web UI, `make full` runs both.
+The same commands work on **Linux (NVIDIA/CUDA or CPU-only)** and **macOS (Apple Silicon/Metal)** — the scripts detect the platform and pick the right engine and flags.
+
+Prerequisites — Ubuntu/Debian: `sudo apt install -y cmake ninja-build nvidia-cuda-toolkit libcurl4-openssl-dev`; macOS: `xcode-select --install && brew install cmake`. Prefer a browser? `make web` opens the built-in Web UI, `make full` runs both.
+
+**Lighter models (no 30 GB download):** if Qwen4-35B is too heavy for your machine (e.g. a 16 GB Mac or a small GPU), run any smaller GGUF from Hugging Face with the same launcher. A Qwen3.5 9B in `Q4_K_M` is a ~5.7 GB download:
+
+```bash
+make download REPO=unsloth/Qwen3.5-9B-GGUF FILE=Qwen3.5-9B-Q4_K_M.gguf
+make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
+```
+
+Need disk space? `make list-models` shows what is downloaded, and `make clean-models NAME=UD-IQ4_XS` frees the ~30 GB Qwen4 quant (asks for confirmation first). See [Running other GGUF models](#running-other-gguf-models-eg-a-9b-that-fits-a-16-gb-mac) for how the generic mode works.
 
 ---
 
@@ -188,21 +199,65 @@ VRAM: 4.56/6.0GB (1.06GB free)  |  RAM: 5.3/31.2GB (25.9GB free)  |  LLM: 2.1GB 
 
 ---
 
+## macOS (Apple Silicon) Support
+
+On a Mac, `make setup` builds **mainline `llama.cpp` with Metal** (`third_party/llama.cpp`) instead of `ik_llama.cpp` — Qwen4 support landed in mainline, and the Turing SM 7.5 patch / ClassLRU cache are CUDA-only. Everything else (`make doctor`, `make dry`, `make cli`, `make web`, `make full`, `make bench`, `make quality`) works unchanged.
+
+What changes under the hood ([scripts/platform_utils.py](scripts/platform_utils.py)):
+
+| Topic | Linux (CUDA) | macOS (Apple Silicon) |
+| :--- | :--- | :--- |
+| Engine | `ik_llama.cpp` + SM 7.5 patch | mainline `llama.cpp`, Metal on by default |
+| Engram on SSD | `-dple -dexp -ot per_layer_token_embd=CPU` | `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU` (Unsloth Qwen4 guide) |
+| GPU memory budget | free VRAM via `nvidia-smi` | Metal working set (~2/3 of unified RAM, or `iogpu.wired_limit_mb`) |
+| Expert split | `--n-cpu-moe` from VRAM tiers | `--n-cpu-moe` computed from working set − core − KV cache |
+| ClassLRU VRAM cache | auto (`--moe-cache-mib`) | disabled (CUDA-only) |
+| KV cache Q8_0 | ≥ 64K on ≤ 8 GB GPUs | ≥ 32K on ≤ 24 GB working set |
+| OOM protection | cgroup v2 `MemoryMax` + `choom` | not available on macOS → explicit warnings instead |
+| Telemetry | `nvidia-smi`, `/proc` | `sysctl`, `vm_stat`, `ps` (unified memory) |
+
+**Realistic expectations by Mac memory** (`make doctor` prints a per-machine estimate):
+
+| Unified memory | Quant | Notes |
+| :--- | :--- | :--- |
+| **16 GB** | `UD-IQ2_XXS` | Tight: backbone (~13.8 GB) exceeds usable RAM, so some experts are paged from the SSD every token. Expect single-digit to low-teens tok/s, visible quality loss on code/JSON, and high memory pressure — close heavy apps and keep context at 8K. **Measured on an M1 16 GB with `UD-IQ4_XS` (19.1 GB backbone): ~3.3–4.0 tok/s decode, ~4–5 tok/s prefill** — it runs, but IQ4 is too big for daily use here. |
+| **24 GB** | `UD-IQ3_XXS` | Usable; 16K context. |
+| **32 GB+** | `UD-IQ4_XS` / `UD-Q4_K_XL` | Comfortable; 32K context with Q8_0 KV cache. |
+
+### Running other GGUF models (e.g. a 9B that fits a 16 GB Mac)
+
+Any GGUF works with the same launcher. When the file name doesn't contain `qwen4`, the scripts switch to a **generic mode**: no Engram/MoE flags (`-ot per_layer_token_embd=CPU`, `-dple`, `--load-mode/--lazy-mode`, `--n-cpu-moe`, ClassLRU), memory budget from the real file size, and `-ngl 99` when it fits.
+
+```bash
+make download REPO=unsloth/Qwen3.5-9B-GGUF FILE=Qwen3.5-9B-Q4_K_M.gguf
+make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
+```
+
+`make dry MODEL=...` shows whether the model fits entirely on the GPU; for models that don't, pass `--ngl` to `scripts/run_safe.py` or pick a smaller quant.
+
+> Tip: on 16–24 GB Macs you can let the GPU use more of the unified memory with `sudo sysctl iogpu.wired_limit_mb=<MB>` (resets on reboot). `make doctor` picks the new limit up automatically. Leave at least ~4 GB for macOS.
+
+---
+
 ## Make Commands Reference
 
 | Command | Description |
 | :--- | :--- |
-| `make setup` *(alias `make install`)* | Interactive TUI wizard: checks hardware & `apt` deps, picks quant/context/RAM headroom, compiles `ik_llama.cpp` (+ SM 7.5 patch) with progress bar, and downloads GGUF shards. |
+| `make setup` *(alias `make install`)* | Interactive TUI wizard: checks hardware & `apt`/`brew` deps, picks quant/context/RAM headroom, compiles `ik_llama.cpp` (+ SM 7.5 patch) on Linux or `llama.cpp` with Metal on macOS, and downloads GGUF shards. |
 | `make config` | Quick interactive config switcher (quant, context, RAM headroom) without rebuilding. |
 | `make cli` *(alias `make chat`)* | Pure-stdlib terminal chat TUI with live `tok/s`, context `%`, VRAM, RAM, `LLM mmap`, and live `/config` tabbed panel. |
+| `make big-ctx` / `make fast-ctx` | One-command chat shortcuts: **256K** in VRAM (`iq4_nl + -ictk q8_0`, ~31.5 tok/s) or **32K** with max ClassLRU (~40–41 tok/s). |
 | `make web` | Starts the guardrail-protected server (auto-avoiding busy ports) and opens the Web UI. |
 | `make full` | Launches both the browser Web UI and the terminal TUI against the same local server. |
 | `make server` | Runs only the OpenAI-compatible local API (`127.0.0.1:8080`) in the foreground. |
+| `make download` | Downloads the configured Qwen4 quant, or any GGUF with `REPO=<org/repo> FILE=<file.gguf>`. |
+| `make list-models` | Lists the models downloaded in `models/` and their disk usage. |
+| `make clean-models` | Deletes every model in `models/`, or just one with `NAME=<folder>`. Asks `[s/N]` first (`YES=1` skips). |
 | `make doctor` / `make estimate` | Non-interactive hardware diagnostics and quantization feasibility table. |
 | `make dry` | Prints the exact safe command and explains every flag without launching anything. |
 | `make bench` | Runs the cgroup-protected reproducible benchmark (`prefill`, `decode`, VRAM, RAM). |
-| `make quality` | Runs the 8-prompt deterministic quality suite (`eval/prompts.json`). |
-| `make roofline` | Compiles and runs the SM 7.5 CUDA/DDR4/NVMe roofline micro-benchmark ([engine/poc/roofline_bench.cu](engine/poc/roofline_bench.cu)). |
+| `make quality` / `make quality-long` | Runs the 8-prompt fast suite (`eval/prompts.json`) or the 6-probe long-context degradation suite (`LONG_TOKENS=16384\|65536`). |
+| `make roofline` | Compiles and runs the SM 7.5 CUDA/DDR4/NVMe roofline micro-benchmark ([engine/poc/roofline_bench.cu](engine/poc/roofline_bench.cu)). Linux + NVIDIA only. |
 | `make compare` | Prints a Markdown comparison table across benchmark JSON runs in `results/`. |
 | `make privacy-check` | Scans all tracked files for accidental local user paths or secrets before pushing. |
 
@@ -216,6 +271,7 @@ qwen4-turing-lab/
 ├── patches/
 │   └── ik_llama_sm75_bf16.patch    # Turing SM 7.5 BF16 intrinsic compatibility patch
 ├── scripts/
+│   ├── platform_utils.py           # Linux/macOS helpers (sysctl, vm_stat, Metal working set, /proc, browser)
 │   ├── setup_wizard.py             # Horizontal stepper panel wizard + arrow-key/tabbed selectors
 │   ├── doctor.py                   # Live VRAM/RAM/CPU/NVMe diagnostics & tok/s estimator
 │   ├── run_safe.py                 # Safe launcher (cgroup v2, choom, -dple/-dexp, port auto-fallback)
@@ -245,6 +301,7 @@ qwen4-turing-lab/
 - [x] **Phase 1:** Reproducible `ik_llama.cpp` baseline on GTX 1660 SUPER 6 GB (**31.4 tok/s** decode, **128K context**, **8/8 quality**, Turing SM 7.5 patch + kernel OOM guardrails)
 - [x] **Phase 2:** Bare-metal SM 7.5 roofline PoC (`make roofline`), empirical verdict on custom C/CUDA vs. ARM NPUs ([docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)), and auto-budgeted **ClassLRU VRAM Expert Cache (`cpu-share 0.92`)** unlocking **41.81 tok/s (+79.9%)**
 - [x] **Phase 3 (KV & QSA Indexer):** Auto `iq4_nl` KV + `-ictk q8_0` indexer ([docs/KV_CACHE_EXPLORATION.md](docs/KV_CACHE_EXPLORATION.md)) — cuts 128K KV from **1827 → 997 MiB**, re-enabling ClassLRU at 128K (**37.9–39.3 tok/s**), unlocking **256K in 6 GB VRAM (31.5 tok/s)**, validated **6/6 (100%)** at **66.1K tokens** (`make quality-long`)
+- [x] **Cross-platform & Generic GGUFs:** macOS Apple Silicon support (mainline `llama.cpp` + Metal, unified-memory budgeting, SSD Engram via `--load-mode mmap --lazy-mode on`), generic GGUF launcher (`make download REPO=... FILE=...`), and `make list-models` / `make clean-models`
 - [ ] **Future Experiments:** Async NVMe Engram prefetch (`io_uring`) & speculative drafting (`DFlash2` / MTP head) evaluation on Turing SM 7.5
 
 ---
