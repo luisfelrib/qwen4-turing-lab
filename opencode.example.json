@@ -1,0 +1,23 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "qwen4-local/qwen4-35b-a3b",
+  "provider": {
+    "qwen4-local": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Qwen4 Local (turing-lab)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "local"
+      },
+      "models": {
+        "qwen4-35b-a3b": {
+          "name": "Qwen4-35B-A3B (UD-IQ4_XS)",
+          "limit": {
+            "context": 131072,
+            "output": 8192
+          }
+        }
+      }
+    }
+  }
+}

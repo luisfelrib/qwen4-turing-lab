@@ -17,7 +17,7 @@ NAME ?=
 YES ?= 0
 PROFILE_FILE := results/.hardware_profile.json
 
-.PHONY: help setup install config download doctor doctor-json estimate dry server cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all roofline compare privacy-check clean list-models clean-models
+.PHONY: help setup install config download doctor doctor-json estimate dry server server-big cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all roofline compare privacy-check clean list-models clean-models
 
 help:
 	@echo ""
@@ -35,7 +35,8 @@ help:
 	@echo "  make fast-ctx          Chat TUI direto em 32k com ClassLRU maximo (~40-41 tok/s)"
 	@echo "  make web               Sobe o servidor seguro e abre a interface Web no navegador"
 	@echo "  make full              Sobe o servidor + abre Web no navegador + Chat TUI no terminal"
-	@echo "  make server            Sobe apenas a API local OpenAI-compatible (127.0.0.1:$(PORT))"
+	@echo "  make server            Sobe apenas a API local OpenAI-compatible (127.0.0.1:8080, ideal p/ OpenCode)"
+	@echo "  make server-big        Sobe a API local em 256k na VRAM (IQ4_NL + -ictk q8_0, p/ agentes de codigo)"
 	@echo ""
 	@echo "  [3. Diagnostico, Benchmark & Qualidade]"
 	@echo "  make doctor            Diagnostico nao-interativo da maquina + viabilidade"
@@ -106,6 +107,9 @@ download:
 
 server:
 	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)"
+
+server-big:
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx 262144 --kv-profile auto
 
 cli:
 	@$(PYTHON) scripts/chat_tui.py \

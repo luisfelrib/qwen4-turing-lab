@@ -542,6 +542,7 @@ def build_command(
                 "--moe-cache-policy",
                 "--moe-cache-cpu-share",
                 "--jinja",
+                "--alias",
                 "--reasoning",
                 "--reasoning-budget",
                 "--host",
@@ -562,6 +563,7 @@ def build_command(
             "-ctk",
             "-ctv",
             "--jinja",
+            "--alias",
             "--reasoning",
             "--host",
             "--port",
@@ -579,12 +581,23 @@ def build_command(
     if mode == "server":
         cmd.extend(["--host", host, "--port", str(port)])
         explanations.append(
-            (f"--host {host} --port {port}", "Expoe API OpenAI-compatible localmente (usada pelo `make quality-check`).")
+            (f"--host {host} --port {port}", "Expoe API OpenAI-compatible localmente (usada pelo `make quality-check` e OpenCode/Cline).")
         )
+        already_alias = any(f in extra_args for f in ("-a", "--alias"))
+        if (not already_alias) and has_flag("--alias"):
+            if qwen4:
+                alias = "qwen4-35b-a3b"
+            else:
+                stem = re.sub(r"-\d{5}-of-\d{5}$", "", model_path.stem, flags=re.IGNORECASE)
+                alias = re.sub(r"[^a-zA-Z0-9._-]+", "-", stem).strip("-").lower() or "local-model"
+            cmd.extend(["--alias", alias])
+            explanations.append(
+                (f"--alias {alias}", "Define um ID limpo em /v1/models (facilita plugar OpenCode, Aider, Cline e clientes OpenAI).")
+            )
         if has_flag("--jinja"):
             cmd.append("--jinja")
             explanations.append(
-                ("--jinja", "Habilita o template Jinja oficial do Qwen4 (suporte a tool calling e controle de thinking).")
+                ("--jinja", "Habilita o template Jinja oficial do modelo (suporte a tool calling e controle de thinking).")
             )
 
     cmd.extend(["-ngl", str(ngl)])

@@ -239,6 +239,19 @@ make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
 
 ---
 
+### Using with OpenCode (or any OpenAI-compatible coding agent)
+
+`make server` exposes an OpenAI-compatible API at `http://127.0.0.1:8080/v1` with `--jinja` (verified live multi-turn `tool_calls` at **~33 tok/s**, **4.5 GB VRAM**, **27 GB RAM free**) and a clean `--alias qwen4-35b-a3b`.
+
+1. Start the local API server (`128K + ClassLRU` or `256K`):
+   ```bash
+   make server      # 128K + ClassLRU (~37-39 tok/s)
+   # or: make server-big   (256K in 6 GB VRAM, ~31.5 tok/s)
+   ```
+2. Copy [opencode.example.json](opencode.example.json) to `~/.config/opencode/opencode.json` (or your project root as `opencode.json`; bump `"context": 262144` if using `make server-big`) and run `opencode`.
+
+---
+
 ## Make Commands Reference
 
 | Command | Description |
@@ -249,7 +262,7 @@ make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
 | `make big-ctx` / `make fast-ctx` | One-command chat shortcuts: **256K** in VRAM (`iq4_nl + -ictk q8_0`, ~31.5 tok/s) or **32K** with max ClassLRU (~40–41 tok/s). |
 | `make web` | Starts the guardrail-protected server (auto-avoiding busy ports) and opens the Web UI. |
 | `make full` | Launches both the browser Web UI and the terminal TUI against the same local server. |
-| `make server` | Runs only the OpenAI-compatible local API (`127.0.0.1:8080`) in the foreground. |
+| `make server` / `make server-big` | Runs the OpenAI-compatible local API (`127.0.0.1:8080/v1`, `--jinja`, `--alias qwen4-35b-a3b`) — ready for OpenCode, Cline, or Aider (`server-big` = 256K). |
 | `make download` | Downloads the configured Qwen4 quant, or any GGUF with `REPO=<org/repo> FILE=<file.gguf>`. |
 | `make list-models` | Lists the models downloaded in `models/` and their disk usage. |
 | `make clean-models` | Deletes every model in `models/`, or just one with `NAME=<folder>`. Asks `[s/N]` first (`YES=1` skips). |
