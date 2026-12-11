@@ -13,9 +13,9 @@ make setup   # wizard: hardware check, quant/context picker, SM 7.5 build, model
 make chat    # terminal chat — starts and stops the local server for you
 ```
 
-![make chat answering a question at 128K context on a GTX 1660 SUPER](docs/assets/make-chat-128k.gif)
+![make big-ctx answering a question at 256K context on a GTX 1660 SUPER](docs/assets/make-chat-256k.gif)
 
-*Real `make chat` session at 128K context on the 6 GB GTX 1660 SUPER (warm page cache; model-load wait trimmed, token streaming is real time).*
+*Real `make big-ctx` session at **256K context** (`iq4_nl` KV + `-ictk q8_0`) on the 6 GB GTX 1660 SUPER (warm page cache; model-load wait trimmed, token streaming is real time).*
 
 The same commands work on **Linux (NVIDIA/CUDA or CPU-only)** and **macOS (Apple Silicon/Metal)** — the scripts detect the platform and pick the right engine and flags.
 
@@ -34,8 +34,8 @@ Need disk space? `make list-models` shows what is downloaded, and `make clean-mo
 
 ## Latest Updates
 
+- **Ubuntu/GNOME Glass Control Center & OpenCode Ready (`make tray`, `make server`)** — native top-bar ON/OFF widget with Gemini-style hover glow, live VRAM/RAM bars, 1-click mode switching (32K–256K), and verified multi-turn `tool_calls` for OpenCode · [opencode.example.json](opencode.example.json)
 - **KV `IQ4_NL` + QSA Indexer `Q8_0` (`-ictk q8_0`)** — 128K + ClassLRU (**37.9–39.3 tok/s**), **256K in 6 GB VRAM (31.5 tok/s)**, 6/6 pass at 66.1K tokens (`make big-ctx` / `make quality-long`) · [docs/KV_CACHE_EXPLORATION.md](docs/KV_CACHE_EXPLORATION.md)
-- **Phase 2 Roofline & ClassLRU MoE Cache** — SM 7.5 roofline (`make roofline`) + `classlru` (`cpu-share 0.92`) unlocking **41.8 tok/s (+79.9%)** · [docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)
 
 ---
 
@@ -197,6 +197,17 @@ VRAM: 4.56/6.0GB (1.06GB free)  |  RAM: 5.3/31.2GB (25.9GB free)  |  LLM: 2.1GB 
 ╰────────────────────────────────────────────────────────────────────────────╯
 ```
 
+### 3. Ubuntu/GNOME Glass Control Center & System Tray (`make tray` / `make tray-install`)
+
+Don't want to open a terminal every time you start or stop your local LLM? Install the lightweight native GTK3 top-bar tray icon (`sudo apt install -y gir1.2-ayatanaappindicator3-0.1`, then `make tray-install`):
+
+<p align="center">
+  <img src="docs/assets/tray-glass-256k.png" alt="Qwen4-35B Local Glass Control Center on Ubuntu GNOME running 256K context in 4.68 GB VRAM" width="420" />
+</p>
+
+- **Zero-VRAM standby:** boots quietly next to Wi-Fi on login (0 MB VRAM) until you flip the switch ON.
+- **1-click presets (32K / 64K / 128K / 256K):** automatically applies the validated KV + QSA indexer + ClassLRU recipe and keeps `~/.config/opencode/opencode.json` in sync.
+
 ---
 
 ## macOS (Apple Silicon) Support
@@ -263,6 +274,7 @@ make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
 | `make web` | Starts the guardrail-protected server (auto-avoiding busy ports) and opens the Web UI. |
 | `make full` | Launches both the browser Web UI and the terminal TUI against the same local server. |
 | `make server` / `make server-big` | Runs the OpenAI-compatible local API (`127.0.0.1:8080/v1`, `--jinja`, `--alias qwen4-35b-a3b`) — ready for OpenCode, Cline, or Aider (`server-big` = 256K). |
+| `make tray` / `make tray-install` | Opens the native Ubuntu/GNOME top-bar Glass Control Center (ON/OFF switch, 32K–256K presets, live VRAM/RAM) and optionally enables login autostart. |
 | `make download` | Downloads the configured Qwen4 quant, or any GGUF with `REPO=<org/repo> FILE=<file.gguf>`. |
 | `make list-models` | Lists the models downloaded in `models/` and their disk usage. |
 | `make clean-models` | Deletes every model in `models/`, or just one with `NAME=<folder>`. Asks `[s/N]` first (`YES=1` skips). |
@@ -289,8 +301,10 @@ qwen4-turing-lab/
 │   ├── doctor.py                   # Live VRAM/RAM/CPU/NVMe diagnostics & tok/s estimator
 │   ├── run_safe.py                 # Safe launcher (cgroup v2, choom, -dple/-dexp, port auto-fallback)
 │   ├── chat_tui.py                 # Zero-dependency streaming terminal TUI + live telemetry + /config
+│   ├── tray_app.py                 # Native Ubuntu/GNOME Glass Control Center & top-bar ON/OFF tray
 │   ├── bench_baseline.py           # Reproducible protected benchmark runner
-│   ├── quality_eval.py             # Deterministic 8-prompt quality evaluator
+│   ├── quality_eval.py             # Deterministic short + long-context degradation evaluator
+│   ├── long_context_suite.py       # 6-probe non-repetitive haystack generator (16K–64K+ tokens)
 │   └── compare_runs.py             # Markdown benchmark comparison generator
 ├── eval/
 │   └── prompts.json                # Curated reasoning, JSON, TypeScript, debug, and Engram tests

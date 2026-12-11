@@ -1,0 +1,1314 @@
+#!/usr/bin/env python3
+"""
+qwen4-turing-lab — Glass Control Center & System Tray (Ubuntu/GNOME)
+
+Icone nativo na barra superior (perto do Wi-Fi) + painel flutuante Glassmorphism
+em GTK3 (100% CSS nativo, sem Electron e sem python3-gi-cairo) com:
+  - Switch ON/OFF estilizado com brilho roxo -> azul -> esmeralda
+  - Cards de modo (32K / 64K / 128K / 256K) e botoes com efeito Gemini Glass:
+    ao passar o mouse, uma luz radial roxo-azul-ciano acompanha o ponteiro
+    iluminando a borda e o fundo de vidro
+  - Telemetria ao vivo de VRAM e RAM + atalhos para Web UI, API (:1708/v1) e log
+
+Pre-requisito (Ubuntu/Debian):
+  sudo apt install -y gir1.2-ayatanaappindicator3-0.1
+
+Uso:
+  make tray              # Abre o icone na barra e exibe o painel Glass
+  make tray-install      # Instala no autostart do login + menu de aplicativos
+  make tray-uninstall    # Remove do autostart e do menu de aplicativos
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+PROFILE_PATH = REPO_ROOT / "results" / ".hardware_profile.json"
+LOG_PATH = REPO_ROOT / "results" / "_tray_server.log"
+LOCK_PATH = Path(f"/tmp/qwen4-turing-lab-tray-{os.getuid()}.lock")
+PID_PATH = Path(f"/tmp/qwen4-turing-lab-tray-{os.getuid()}.pid")
+ICON_DIR = Path(f"/tmp/qwen4-turing-lab-tray-icons-{os.getuid()}")
+
+AUTOSTART_DESKTOP = Path.home() / ".config" / "autostart" / "qwen4-turing-lab-tray.desktop"
+APP_MENU_DESKTOP = Path.home() / ".local" / "share" / "applications" / "qwen4-turing-lab-tray.desktop"
+OPENCODE_CONFIG = Path.home() / ".config" / "opencode" / "opencode.json"
+
+# (ctx_tokens, titulo_curto, subtitulo, tag_speed)
+CTX_PRESETS: List[Tuple[int, str, str, str]] = [
+    (32768, "32K Turbo", "ClassLRU maximo", "~40 tok/s"),
+    (65536, "64K Equilibrado", "KV Q8 + ClassLRU", "~39 tok/s"),
+    (131072, "128K Sweet Spot", "IQ4 + ClassLRU", "~38 tok/s"),
+    (262144, "256K Ultra-Longo", "IQ4 inteiro VRAM", "~31.5 tok/s"),
+]
+
+
+def load_profile() -> Dict[str, Any]:
+    if PROFILE_PATH.exists():
+        try:
+            return json.loads(PROFILE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def save_profile_fields(updates: Dict[str, Any]) -> Dict[str, Any]:
+    prof = load_profile()
+    prof.update(updates)
+    PROFILE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PROFILE_PATH.write_text(json.dumps(prof, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return prof
+
+
+def sync_opencode_context(ctx_size: int, port: int) -> None:
+    """Se ~/.config/opencode/opencode.json apontar para nossa porta local, mantem limit.context sincronizado."""
+    if not OPENCODE_CONFIG.exists():
+        return
+    try:
+        data = json.loads(OPENCODE_CONFIG.read_text(encoding="utf-8"))
+        providers = data.get("provider")
+        if not isinstance(providers, dict):
+            return
+        changed = False
+        target_url = f"http://127.0.0.1:{port}/v1"
+        for prov in providers.values():
+            if not isinstance(prov, dict):
+                continue
+            opts = prov.get("options") or {}
+            if opts.get("baseURL") == target_url:
+                models = prov.get("models") or {}
+                for m in models.values():
+                    if isinstance(m, dict):
+                        lim = m.setdefault("limit", {})
+                        if isinstance(lim, dict) and lim.get("context") != ctx_size:
+                            lim["context"] = ctx_size
+                            changed = True
+        if changed:
+            OPENCODE_CONFIG.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def get_vram_usage_gb() -> Tuple[Optional[float], Optional[float]]:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        ).decode("utf-8").strip()
+        if not out:
+            return None, None
+        parts = [p.strip() for p in out.splitlines()[0].split(",")]
+        return round(float(parts[0]) / 1024.0, 2), round(float(parts[1]) / 1024.0, 1)
+    except Exception:
+        return None, None
+
+
+def get_ram_usage_gb() -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    """Retorna (used_gb, avail_gb, total_gb) via /proc/meminfo."""
+    try:
+        mem: Dict[str, int] = {}
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                mem[k.strip()] = int(v.strip().split()[0])
+        tot_kb = mem.get("MemTotal", 0)
+        avail_kb = mem.get("MemAvailable", 0)
+        if tot_kb <= 0:
+            return None, None, None
+        used = round(max(0, tot_kb - avail_kb) / (1024 * 1024), 1)
+        avail = round(avail_kb / (1024 * 1024), 1)
+        tot = round(tot_kb / (1024 * 1024), 1)
+        return used, avail, tot
+    except Exception:
+        return None, None, None
+
+
+def probe_server_health(port: int, timeout_s: float = 0.8) -> bool:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/health", timeout=timeout_s) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _draw_four_point_star(
+    draw: Any, cx: float, cy: float, outer_r: float, inner_r: float, fill: Tuple[int, int, int, int]
+) -> None:
+    """Desenha uma estrela de 4 pontas (simbolo de IA + alusao ao Qwen4) com curvas suaves."""
+    pts: List[Tuple[float, float]] = []
+    steps = 16
+    for q in range(4):
+        a0 = q * (3.14159265 / 2.0) - (3.14159265 / 2.0)
+        a1 = a0 + (3.14159265 / 2.0)
+        # Curva bezier quadratica entre ponta externa -> vertice interno -> proxima ponta externa
+        import math
+
+        p0 = (cx + math.cos(a0) * outer_r, cy + math.sin(a0) * outer_r)
+        amid = (a0 + a1) / 2.0
+        p1 = (cx + math.cos(amid) * inner_r, cy + math.sin(amid) * inner_r)
+        p2 = (cx + math.cos(a1) * outer_r, cy + math.sin(a1) * outer_r)
+        for i in range(steps):
+            t = i / float(steps)
+            u = 1.0 - t
+            x = u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0]
+            y = u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1]
+            pts.append((x, y))
+    draw.polygon(pts, fill=fill)
+
+
+def _render_icon_image(state: str, size: int = 64) -> Any:
+    """
+    Renderiza o emblema custom do Qwen4 Turing Lab em alta resolucao (256x256 -> LANCZOS):
+      - Squircle de vidro escuro com pinos sutis de silicio (GPU Turing)
+      - 3 arcos concentricos / camadas (hierarquia NVMe -> RAM -> GDDR6 ClassLRU)
+      - Estrela 4-pontas luminosa no nucleo (IA + Qwen4) em gradiente roxo -> azul -> ciano
+    """
+    import math
+    from PIL import Image, ImageDraw, ImageFilter  # type: ignore
+
+    S = 256
+    img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    palettes = {
+        "off": {
+            "bg": (20, 27, 42, 255),
+            "ring": (100, 116, 139, 235),
+            "pin": (100, 116, 139, 170),
+            "arc1": (100, 116, 139, 140),
+            "arc2": (148, 163, 184, 175),
+            "glow": (100, 116, 139, 55),
+            "star_outer": (148, 163, 184, 240),
+            "star_inner": (226, 232, 240, 255),
+            "dot": None,
+        },
+        "starting": {
+            "bg": (34, 22, 16, 255),
+            "ring": (251, 191, 36, 255),
+            "pin": (245, 158, 11, 210),
+            "arc1": (139, 92, 246, 210),
+            "arc2": (251, 191, 36, 235),
+            "glow": (245, 158, 11, 145),
+            "star_outer": (251, 191, 36, 255),
+            "star_inner": (255, 251, 235, 255),
+            "dot": (251, 191, 36, 255),
+        },
+        "on": {
+            "bg": (14, 18, 36, 255),
+            "ring": (139, 92, 246, 255),
+            "pin": (56, 189, 248, 220),
+            "arc1": (139, 92, 246, 235),   # roxo (ClassLRU / GDDR6)
+            "arc2": (59, 130, 246, 240),   # azul eletrico (KV IQ4)
+            "glow": (124, 58, 237, 170),
+            "star_outer": (56, 189, 248, 255),  # ciano luminoso
+            "star_inner": (248, 250, 252, 255),
+            "dot": (16, 185, 129, 255),    # esmeralda online
+        },
+    }
+    p = palettes.get(state, palettes["on"])
+
+    # 1. Pinos discretos de chip GPU nos 4 lados (simbolizando otimizacao de silicio)
+    pin_positions = (84, 128, 172)
+    for pos in pin_positions:
+        draw.rounded_rectangle((pos - 5, 10, pos + 5, 34), radius=4, fill=p["pin"])
+        draw.rounded_rectangle((pos - 5, S - 34, pos + 5, S - 10), radius=4, fill=p["pin"])
+        draw.rounded_rectangle((10, pos - 5, 34, pos + 5), radius=4, fill=p["pin"])
+        draw.rounded_rectangle((S - 34, pos - 5, S - 10, pos + 5), radius=4, fill=p["pin"])
+
+    # 2. Corpo squircle de vidro escuro com borda luminosa
+    pad = 28
+    draw.rounded_rectangle((pad, pad, S - pad, S - pad), radius=54, fill=p["bg"], outline=p["ring"], width=10)
+
+    # 3. Backlight radial interno (efeito vidro + aurora)
+    glow_layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(glow_layer)
+    gdraw.ellipse((54, 54, S - 54, S - 54), fill=p["glow"])
+    if state == "on":
+        gdraw.ellipse((86, 46, S - 46, S - 86), fill=(34, 211, 238, 115))
+    glow_layer = glow_layer.filter(ImageFilter.GaussianBlur(radius=22))
+    img = Image.alpha_composite(img, glow_layer)
+    draw = ImageDraw.Draw(img)
+
+    # 4. Arcos orbitais duplos (aludindo ao 'Q' do Qwen4 + fluxo de memoria 3-tier otimizado)
+    draw.arc((54, 54, S - 54, S - 54), start=210, end=350, fill=p["arc2"], width=10)
+    draw.arc((54, 54, S - 54, S - 54), start=30, end=170, fill=p["arc1"], width=10)
+    # Pequena "cauda" diagonal elegante no quadrante inferior direito (remetendo ao Q + seta de ganho)
+    cx, cy = S / 2.0, S / 2.0
+    draw.line((cx + 38, cy + 38, cx + 62, cy + 62), fill=p["arc2"], width=11)
+
+    # 5. Estrela 4-pontas de IA (Qwen4) no centro — camada externa ciano/roxa + nucleo branco brilhante
+    _draw_four_point_star(draw, cx, cy, outer_r=56.0, inner_r=15.0, fill=p["star_outer"])
+    _draw_four_point_star(draw, cx, cy, outer_r=36.0, inner_r=10.0, fill=p["star_inner"])
+
+    # 6. Ponto de status vivo no canto inferior direito quando ativo/carregando
+    if p["dot"] is not None:
+        r_dot = 26
+        dx, dy = S - 40, S - 40
+        draw.ellipse((dx - r_dot - 6, dy - r_dot - 6, dx + r_dot + 6, dy + r_dot + 6), fill=(10, 14, 26, 255))
+        draw.ellipse((dx - r_dot, dy - r_dot, dx + r_dot, dy + r_dot), fill=p["dot"])
+
+    # Re-desenha a borda do squircle se algum brilho vazou
+    _ = math.pi
+    return img.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def generate_tray_icons() -> Dict[str, str]:
+    """Gera 3 icones PNG nitidos (off/starting/on) + versao 128px para o menu de apps/painel."""
+    fallback = {
+        "off": "media-playback-stop",
+        "starting": "emblem-synchronizing",
+        "on": "emblem-default",
+    }
+    try:
+        import PIL  # noqa: F401
+    except Exception:
+        return fallback
+
+    ICON_DIR.mkdir(parents=True, exist_ok=True)
+    paths: Dict[str, str] = {}
+    for state in ("off", "starting", "on"):
+        out_path = ICON_DIR / f"qwen4-{state}.png"
+        _render_icon_image(state, size=64).save(out_path)
+        paths[state] = str(out_path)
+    # Versao 128x128 nitida para o cabecalho do Painel Glass e icone do Ubuntu Dock
+    for state in ("off", "starting", "on"):
+        hd_path = ICON_DIR / f"qwen4-{state}-hd.png"
+        _render_icon_image(state, size=128).save(hd_path)
+        paths[f"{state}_hd"] = str(hd_path)
+    return paths
+
+
+def install_autostart() -> int:
+    icons = generate_tray_icons()
+    icon_dest_dir = Path.home() / ".local" / "share" / "icons"
+    icon_dest_dir.mkdir(parents=True, exist_ok=True)
+    icon_field = "utilities-terminal"
+    src_icon = Path(icons.get("on_hd", icons.get("on", "")))
+    if src_icon.exists():
+        dst_icon = icon_dest_dir / "qwen4-turing-lab.png"
+        dst_icon.write_bytes(src_icon.read_bytes())
+        icon_field = str(dst_icon)
+
+    autostart_content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Qwen4 Local AI (Tray)\n"
+        "Comment=Controle ON/OFF e Painel Glass do Qwen4-35B-A3B\n"
+        f"Exec={sys.executable} {SCRIPT_DIR / 'tray_app.py'}\n"
+        f"Path={REPO_ROOT}\n"
+        f"Icon={icon_field}\n"
+        "Terminal=false\n"
+        "Categories=Development;Utility;\n"
+        "X-GNOME-Autostart-enabled=true\n"
+    )
+    app_menu_content = autostart_content.replace(
+        f"Exec={sys.executable} {SCRIPT_DIR / 'tray_app.py'}",
+        f"Exec={sys.executable} {SCRIPT_DIR / 'tray_app.py'} --show",
+    )
+    AUTOSTART_DESKTOP.parent.mkdir(parents=True, exist_ok=True)
+    AUTOSTART_DESKTOP.write_text(autostart_content, encoding="utf-8")
+    APP_MENU_DESKTOP.parent.mkdir(parents=True, exist_ok=True)
+    APP_MENU_DESKTOP.write_text(app_menu_content, encoding="utf-8")
+    print(f"[OK] Autostart instalado em: {AUTOSTART_DESKTOP}")
+    print(f"[OK] Atalho do painel criado em: {APP_MENU_DESKTOP}")
+    print("[INFO] No login nasce discreto na barra (0 MB VRAM); clicar no app abre o Painel Glass.")
+    return 0
+
+
+def uninstall_autostart() -> int:
+    removed = False
+    for target in (AUTOSTART_DESKTOP, APP_MENU_DESKTOP):
+        if target.exists():
+            target.unlink()
+            print(f"[OK] Removido: {target}")
+            removed = True
+    if not removed:
+        print("[INFO] Nenhum arquivo de autostart encontrado.")
+    return 0
+
+
+def run_tray(show_on_start: bool = False) -> int:
+    # Instancia unica: se ja estiver rodando e passou --show, sinaliza SIGUSR1 para abrir/alternar o painel!
+    lock_file = open(LOCK_PATH, "w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if show_on_start and PID_PATH.exists():
+            try:
+                old_pid = int(PID_PATH.read_text(encoding="utf-8").strip())
+                os.kill(old_pid, signal.SIGUSR1)
+                return 0
+            except Exception:
+                pass
+        print("[INFO] O Qwen4 Tray ja esta rodando na barra superior.")
+        return 0
+
+    PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
+
+    try:
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import Gdk, GdkPixbuf, GLib, Gtk  # type: ignore
+
+        try:
+            gi.require_version("AyatanaAppIndicator3", "0.1")
+            from gi.repository import AyatanaAppIndicator3 as AppIndicator  # type: ignore
+        except (ValueError, ImportError):
+            gi.require_version("AppIndicator3", "0.1")
+            from gi.repository import AppIndicator3 as AppIndicator  # type: ignore
+
+        notify_ok = False
+        try:
+            gi.require_version("Notify", "0.7")
+            from gi.repository import Notify  # type: ignore
+
+            Notify.init("qwen4-turing-lab")
+            notify_ok = True
+        except Exception:
+            Notify = None  # type: ignore
+    except Exception as exc:
+        print(f"[ERRO] Falha ao carregar GTK/AppIndicator3: {exc}")
+        print("Instale no Ubuntu/Debian: sudo apt install -y gir1.2-ayatanaappindicator3-0.1")
+        return 1
+
+    icons = generate_tray_icons()
+
+    base_css = b"""
+    window.glass-window {
+        background-color: transparent;
+    }
+    .glass-shell {
+        background-color: rgba(10, 14, 26, 0.90);
+        background-image:
+            radial-gradient(circle at 18% 6%, rgba(139, 92, 246, 0.28), transparent 52%),
+            radial-gradient(circle at 86% 10%, rgba(56, 189, 248, 0.22), transparent 50%),
+            linear-gradient(180deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.0) 24%);
+        border-radius: 20px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.62), 0 0 28px rgba(99, 102, 241, 0.20);
+        padding: 18px;
+    }
+    .glass-shell.is-on {
+        border: 1px solid rgba(139, 92, 246, 0.36);
+        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.62), 0 0 34px rgba(99, 102, 241, 0.32), 0 0 18px rgba(34, 211, 238, 0.16);
+    }
+    .title-main {
+        color: #f8fafc;
+        font-family: "Ubuntu", "Inter", "Sans";
+        font-size: 16px;
+        font-weight: 700;
+    }
+    .title-sub {
+        color: #94a3b8;
+        font-family: "Ubuntu", "Inter", "Sans";
+        font-size: 11px;
+    }
+    .title-sub.online {
+        color: #6ee7b7;
+    }
+    .title-sub.starting {
+        color: #fcd34d;
+    }
+    .section-label {
+        color: #64748b;
+        font-family: "Ubuntu", "Inter", "Sans";
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 1px;
+    }
+    .card-title {
+        color: #f1f5f9;
+        font-family: "Ubuntu", "Inter", "Sans";
+        font-size: 12.5px;
+        font-weight: 700;
+    }
+    .card-sub {
+        color: #94a3b8;
+        font-family: "Ubuntu", "Inter", "Sans";
+        font-size: 10.5px;
+    }
+    .card-badge {
+        color: #7dd3fc;
+        font-family: "Ubuntu Mono", "Monospace";
+        font-size: 10.5px;
+        font-weight: 700;
+    }
+    .metric-label {
+        color: #cbd5e1;
+        font-family: "Ubuntu", "Inter", "Sans";
+        font-size: 11px;
+        font-weight: 600;
+    }
+    .metric-val {
+        color: #94a3b8;
+        font-family: "Ubuntu Mono", "Monospace";
+        font-size: 11px;
+    }
+    .pill-label {
+        color: #e2e8f0;
+        font-family: "Ubuntu", "Inter", "Sans";
+        font-size: 11.5px;
+        font-weight: 600;
+    }
+    /* Switch estilizado Gemini Glass */
+    switch.qwen-switch {
+        min-width: 56px;
+        min-height: 30px;
+        border-radius: 999px;
+        background-color: rgba(255, 255, 255, 0.10);
+        background-image: none;
+        border: 1px solid rgba(255, 255, 255, 0.20);
+        color: transparent;
+        font-size: 1px;
+        transition: all 220ms ease;
+    }
+    switch.qwen-switch:hover {
+        border: 1px solid rgba(167, 139, 250, 0.85);
+        box-shadow: 0 0 16px rgba(139, 92, 246, 0.45), 0 0 24px rgba(59, 130, 246, 0.25);
+    }
+    switch.qwen-switch:checked {
+        background-image: linear-gradient(135deg, #8b5cf6, #3b82f6 58%, #10b981);
+        border: 1px solid rgba(125, 211, 252, 0.72);
+        box-shadow: 0 0 18px rgba(139, 92, 246, 0.55), 0 0 28px rgba(56, 189, 248, 0.30);
+    }
+    switch.qwen-switch.starting {
+        background-image: linear-gradient(135deg, #8b5cf6, #f59e0b);
+        border: 1px solid rgba(251, 191, 36, 0.85);
+        box-shadow: 0 0 18px rgba(245, 158, 11, 0.50);
+    }
+    switch.qwen-switch slider {
+        min-width: 24px;
+        min-height: 24px;
+        margin: 2px;
+        border-radius: 999px;
+        background-color: #f8fafc;
+        background-image: none;
+        border: none;
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.40);
+        transition: all 200ms ease;
+    }
+    /* Barras de telemetria */
+    progressbar.tel-bar trough {
+        min-height: 7px;
+        border-radius: 999px;
+        background-color: rgba(255, 255, 255, 0.08);
+        border: none;
+    }
+    progressbar.tel-bar.vram progress {
+        min-height: 7px;
+        border-radius: 999px;
+        background-image: linear-gradient(90deg, #8b5cf6, #3b82f6, #22d3ee);
+        border: none;
+    }
+    progressbar.tel-bar.vram-hot progress {
+        min-height: 7px;
+        border-radius: 999px;
+        background-image: linear-gradient(90deg, #f59e0b, #ef4444);
+        border: none;
+    }
+    progressbar.tel-bar.ram progress {
+        min-height: 7px;
+        border-radius: 999px;
+        background-image: linear-gradient(90deg, #6366f1, #38bdf8);
+        border: none;
+    }
+    """
+    global_provider = Gtk.CssProvider()
+    global_provider.load_from_data(base_css)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), global_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+    class GlowGlassCard(Gtk.EventBox):
+        """
+        Card/Botao de vidro com borda e backlight radial roxo -> azul -> ciano
+        que acompanha o ponteiro do mouse em tempo real (100% GTK3 CSS nativo).
+        """
+
+        def __init__(
+            self,
+            child: Gtk.Widget,
+            on_click: Optional[Callable[[], None]] = None,
+            radius: int = 14,
+            active: bool = False,
+        ) -> None:
+            super().__init__()
+            self.on_click = on_click
+            self.radius = radius
+            self.active = active
+            self.hovered = False
+            self._last_update = 0.0
+
+            self.outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            self.inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            self.inner.pack_start(child, True, True, 0)
+            self.outer.pack_start(self.inner, True, True, 0)
+            self.add(self.outer)
+
+            self.outer_css = Gtk.CssProvider()
+            self.inner_css = Gtk.CssProvider()
+            self.outer.get_style_context().add_provider(self.outer_css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+            self.inner.get_style_context().add_provider(self.inner_css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+
+            self.add_events(
+                Gdk.EventMask.POINTER_MOTION_MASK
+                | Gdk.EventMask.ENTER_NOTIFY_MASK
+                | Gdk.EventMask.LEAVE_NOTIFY_MASK
+                | Gdk.EventMask.BUTTON_PRESS_MASK
+            )
+            self.connect("motion-notify-event", self._on_motion)
+            self.connect("enter-notify-event", self._on_enter)
+            self.connect("leave-notify-event", self._on_leave)
+            self.connect("button-press-event", self._on_press)
+
+            self._apply_idle()
+
+        def set_active(self, active: bool) -> None:
+            if self.active != active:
+                self.active = active
+                if not self.hovered:
+                    self._apply_idle()
+
+        def _apply_idle(self) -> None:
+            r = self.radius
+            ri = max(4, r - 2)
+            if self.active:
+                outer_css = (
+                    f"box {{ border-radius: {r}px; padding: 1.5px; "
+                    "background-image: linear-gradient(135deg, rgba(167, 139, 250, 0.88), "
+                    "rgba(59, 130, 246, 0.82) 55%, rgba(34, 211, 238, 0.85)); "
+                    "box-shadow: 0 0 16px rgba(139, 92, 246, 0.30), 0 0 22px rgba(59, 130, 246, 0.16); }"
+                )
+                inner_css = (
+                    f"box {{ border-radius: {ri}px; "
+                    "background-color: rgba(17, 23, 42, 0.94); "
+                    "background-image: linear-gradient(135deg, rgba(139, 92, 246, 0.18), rgba(59, 130, 246, 0.12)); }"
+                )
+            else:
+                outer_css = (
+                    f"box {{ border-radius: {r}px; padding: 1px; "
+                    "background-color: rgba(255, 255, 255, 0.11); background-image: none; box-shadow: none; }"
+                )
+                inner_css = (
+                    f"box {{ border-radius: {ri}px; "
+                    "background-color: rgba(15, 20, 35, 0.88); background-image: none; }"
+                )
+            self.outer_css.load_from_data(outer_css.encode("utf-8"))
+            self.inner_css.load_from_data(inner_css.encode("utf-8"))
+
+        def _apply_hover(self, x: float, y: float) -> None:
+            r = self.radius
+            ri = max(4, r - 2)
+            px, py = int(x), int(y)
+            outer_css = (
+                f"box {{ border-radius: {r}px; padding: 1.5px; "
+                f"background-image: radial-gradient(circle at {px}px {py}px, "
+                "rgba(196, 132, 252, 0.98), rgba(59, 130, 246, 0.92) 44%, "
+                "rgba(34, 211, 238, 0.38) 76%, rgba(255, 255, 255, 0.12)); "
+                "box-shadow: 0 0 18px rgba(139, 92, 246, 0.42), 0 0 28px rgba(59, 130, 246, 0.24); }"
+            )
+            inner_css = (
+                f"box {{ border-radius: {ri}px; "
+                "background-color: rgba(16, 22, 40, 0.92); "
+                f"background-image: radial-gradient(circle at {px}px {py}px, "
+                "rgba(139, 92, 246, 0.30), rgba(59, 130, 246, 0.16) 50%, transparent 84%); }"
+            )
+            self.outer_css.load_from_data(outer_css.encode("utf-8"))
+            self.inner_css.load_from_data(inner_css.encode("utf-8"))
+
+        def _on_enter(self, _w: Any, ev: Any) -> bool:
+            self.hovered = True
+            if self.on_click is not None:
+                win = self.get_window()
+                if win:
+                    win.set_cursor(Gdk.Cursor.new_from_name(self.get_display(), "pointer"))
+            self._apply_hover(ev.x, ev.y)
+            return False
+
+        def _on_motion(self, _w: Any, ev: Any) -> bool:
+            if not self.hovered:
+                return False
+            now = time.monotonic()
+            if now - self._last_update < 0.025:
+                return False
+            self._last_update = now
+            self._apply_hover(ev.x, ev.y)
+            return False
+
+        def _on_leave(self, *_args: Any) -> bool:
+            self.hovered = False
+            win = self.get_window()
+            if win:
+                win.set_cursor(None)
+            self._apply_idle()
+            return False
+
+        def _on_press(self, _w: Any, ev: Any) -> bool:
+            if ev.button == 1 and self.on_click is not None:
+                self.on_click()
+                return True
+            return False
+
+    class GlassControlPanel(Gtk.Window):
+        """Painel flutuante glassmorfico ancorado no topo direito (abaixo do Wi-Fi)."""
+
+        def __init__(self, controller: Any) -> None:
+            super().__init__(type=Gtk.WindowType.TOPLEVEL)
+            self.ctrl = controller
+            self._syncing_switch = False
+
+            self.set_title("Qwen4 Control Center")
+            self.set_decorated(False)
+            self.set_resizable(False)
+            self.set_keep_above(True)
+            self.set_skip_taskbar_hint(True)
+            self.set_skip_pager_hint(True)
+            self.set_app_paintable(True)
+            self.set_size_request(408, -1)
+            self.get_style_context().add_class("glass-window")
+
+            screen = self.get_screen()
+            visual = screen.get_rgba_visual()
+            if visual is not None and screen.is_composited():
+                self.set_visual(visual)
+
+            self.add_events(Gdk.EventMask.KEY_PRESS_MASK | Gdk.EventMask.FOCUS_CHANGE_MASK)
+            self.connect("key-press-event", self._on_key)
+            self.connect("focus-out-event", self._on_focus_out)
+
+            # Wrapper com margem externa para a sombra/glow do card aparecer sem corte
+            outer_pad = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            outer_pad.set_margin_top(12)
+            outer_pad.set_margin_bottom(14)
+            outer_pad.set_margin_start(14)
+            outer_pad.set_margin_end(14)
+            self.add(outer_pad)
+
+            self.shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=13)
+            self.shell.get_style_context().add_class("glass-shell")
+            outer_pad.pack_start(self.shell, True, True, 0)
+
+            # ── Header: Emblema AI Chip + Titulo + Status + Switch Glass ───
+            hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=11)
+            self.header_icon = Gtk.Image()
+            self._set_header_icon("off")
+            hdr.pack_start(self.header_icon, False, False, 0)
+
+            title_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            self.lbl_title = Gtk.Label(label="Qwen4-35B Local")
+            self.lbl_title.set_xalign(0.0)
+            self.lbl_title.get_style_context().add_class("title-main")
+
+            self.lbl_sub = Gtk.Label(label="○ Desligado · Porta 1708")
+            self.lbl_sub.set_xalign(0.0)
+            self.lbl_sub.get_style_context().add_class("title-sub")
+            title_col.pack_start(self.lbl_title, False, False, 0)
+            title_col.pack_start(self.lbl_sub, False, False, 0)
+
+            self.switch = Gtk.Switch()
+            self.switch.set_valign(Gtk.Align.CENTER)
+            self.switch.get_style_context().add_class("qwen-switch")
+            self.switch.connect("state-set", self._on_switch_toggled)
+
+            hdr.pack_start(title_col, True, True, 0)
+            hdr.pack_end(self.switch, False, False, 0)
+            self.shell.pack_start(hdr, False, False, 0)
+
+            # ── Modos (Grid 2x2 com Gemini Glow Hover) ─────────────────────
+            lbl_m = Gtk.Label(label="MODO / CONTEXTO")
+            lbl_m.set_xalign(0.0)
+            lbl_m.get_style_context().add_class("section-label")
+            self.shell.pack_start(lbl_m, False, False, 0)
+
+            grid = Gtk.Grid()
+            grid.set_row_spacing(10)
+            grid.set_column_spacing(10)
+            grid.set_column_homogeneous(True)
+            grid.set_margin_top(2)
+            grid.set_margin_bottom(2)
+            grid.set_margin_start(2)
+            grid.set_margin_end(2)
+            self.mode_cards: Dict[int, GlowGlassCard] = {}
+            for idx, (ctx_val, title, sub, speed) in enumerate(CTX_PRESETS):
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+                box.set_margin_top(10)
+                box.set_margin_bottom(10)
+                box.set_margin_start(11)
+                box.set_margin_end(11)
+
+                top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                lt = Gtk.Label(label=title)
+                lt.set_xalign(0.0)
+                lt.get_style_context().add_class("card-title")
+                lb = Gtk.Label(label=speed)
+                lb.set_xalign(1.0)
+                lb.get_style_context().add_class("card-badge")
+                top_row.pack_start(lt, True, True, 0)
+                top_row.pack_end(lb, False, False, 0)
+
+                ls = Gtk.Label(label=sub)
+                ls.set_xalign(0.0)
+                ls.get_style_context().add_class("card-sub")
+
+                box.pack_start(top_row, False, False, 0)
+                box.pack_start(ls, False, False, 0)
+
+                card = GlowGlassCard(
+                    box,
+                    on_click=lambda c=ctx_val: self.ctrl.select_mode(c),
+                    radius=13,
+                    active=(ctx_val == self.ctrl.ctx),
+                )
+                self.mode_cards[ctx_val] = card
+                grid.attach(card, idx % 2, idx // 2, 1, 1)
+            self.shell.pack_start(grid, False, False, 0)
+
+            # ── Telemetria ao vivo (VRAM + RAM) ────────────────────────────
+            lbl_t = Gtk.Label(label="TELEMETRIA AO VIVO")
+            lbl_t.set_xalign(0.0)
+            lbl_t.get_style_context().add_class("section-label")
+            self.shell.pack_start(lbl_t, False, False, 0)
+
+            tel_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+            tel_box.set_margin_top(10)
+            tel_box.set_margin_bottom(11)
+            tel_box.set_margin_start(12)
+            tel_box.set_margin_end(12)
+
+            v_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            lv = Gtk.Label(label="VRAM")
+            lv.set_xalign(0.0)
+            lv.get_style_context().add_class("metric-label")
+            self.lbl_vram = Gtk.Label(label="—")
+            self.lbl_vram.set_xalign(1.0)
+            self.lbl_vram.get_style_context().add_class("metric-val")
+            v_row.pack_start(lv, False, False, 0)
+            v_row.pack_end(self.lbl_vram, False, False, 0)
+            self.bar_vram = Gtk.ProgressBar()
+            self.bar_vram.get_style_context().add_class("tel-bar")
+            self.bar_vram.get_style_context().add_class("vram")
+
+            r_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            lr = Gtk.Label(label="RAM")
+            lr.set_xalign(0.0)
+            lr.get_style_context().add_class("metric-label")
+            self.lbl_ram = Gtk.Label(label="—")
+            self.lbl_ram.set_xalign(1.0)
+            self.lbl_ram.get_style_context().add_class("metric-val")
+            r_row.pack_start(lr, False, False, 0)
+            r_row.pack_end(self.lbl_ram, False, False, 0)
+            self.bar_ram = Gtk.ProgressBar()
+            self.bar_ram.get_style_context().add_class("tel-bar")
+            self.bar_ram.get_style_context().add_class("ram")
+
+            tel_box.pack_start(v_row, False, False, 0)
+            tel_box.pack_start(self.bar_vram, False, False, 0)
+            tel_box.pack_start(r_row, False, False, 0)
+            tel_box.pack_start(self.bar_ram, False, False, 0)
+
+            tel_card = GlowGlassCard(tel_box, on_click=None, radius=13, active=False)
+            self.shell.pack_start(tel_card, False, False, 0)
+
+            # ── Acoes rapidas (Pills com glow) ─────────────────────────────
+            act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            act_row.set_homogeneous(True)
+
+            def make_pill(text: str, cb: Callable[[], None]) -> GlowGlassCard:
+                lbl = Gtk.Label(label=text)
+                lbl.set_margin_top(7)
+                lbl.set_margin_bottom(7)
+                lbl.set_margin_start(6)
+                lbl.set_margin_end(6)
+                lbl.get_style_context().add_class("pill-label")
+                return GlowGlassCard(lbl, on_click=cb, radius=11, active=False)
+
+            act_row.pack_start(make_pill("Web UI", self.ctrl.open_web), True, True, 0)
+            act_row.pack_start(make_pill("Copiar API", self.ctrl.copy_api), True, True, 0)
+            act_row.pack_start(make_pill("Log", self.ctrl.open_log), True, True, 0)
+            act_row.pack_start(make_pill("Fechar", self.hide), True, True, 0)
+            self.shell.pack_start(act_row, False, False, 0)
+
+        def _set_header_icon(self, state: str) -> None:
+            icon_key = "on_hd" if state in ("on", "external") else f"{state}_hd"
+            path = icons.get(icon_key) or icons.get(state, "")
+            if path and Path(path).exists():
+                try:
+                    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, 38, 38, True)
+                    self.header_icon.set_from_pixbuf(pb)
+                except Exception:
+                    pass
+
+        def _on_switch_toggled(self, _sw: Any, desired: bool) -> bool:
+            if self._syncing_switch:
+                return False
+            if desired and self.ctrl.state == "off":
+                self.ctrl.start_async()
+            elif (not desired) and self.ctrl.state in ("on", "external", "starting"):
+                self.ctrl.stop_async()
+            return True
+
+        def position_top_right(self) -> None:
+            display = Gdk.Display.get_default()
+            mon = display.get_primary_monitor() or display.get_monitor(0)
+            geo = mon.get_geometry()
+            _min_w, nat_w = self.get_preferred_width()
+            w = max(408, nat_w)
+            x = geo.x + geo.width - w - 12
+            y = geo.y + 38
+            self.move(x, y)
+
+        def toggle_visibility(self) -> None:
+            if self.get_visible():
+                self.hide()
+            else:
+                self.show_all()
+                self.position_top_right()
+                self.present()
+
+        def update_view(
+            self,
+            state: str,
+            ctx: int,
+            port: int,
+            vram_u: Optional[float],
+            vram_t: Optional[float],
+            ram_u: Optional[float],
+            ram_a: Optional[float],
+            ram_t: Optional[float],
+        ) -> None:
+            self._syncing_switch = True
+            try:
+                is_active = state in ("on", "external", "starting")
+                self.switch.set_active(is_active)
+                self.switch.set_state(is_active)
+                sw_ctx = self.switch.get_style_context()
+                if state == "starting":
+                    sw_ctx.add_class("starting")
+                else:
+                    sw_ctx.remove_class("starting")
+            finally:
+                self._syncing_switch = False
+
+            self._set_header_icon(state)
+            sh_ctx = self.shell.get_style_context()
+            sub_ctx = self.lbl_sub.get_style_context()
+            sub_ctx.remove_class("online")
+            sub_ctx.remove_class("starting")
+
+            ctx_k = f"{ctx // 1024}K" if ctx >= 1024 else str(ctx)
+            if state == "on":
+                sh_ctx.add_class("is-on")
+                sub_ctx.add_class("online")
+                self.lbl_sub.set_text(f"● Online · {ctx_k} · 127.0.0.1:{port}/v1")
+            elif state == "external":
+                sh_ctx.add_class("is-on")
+                sub_ctx.add_class("online")
+                self.lbl_sub.set_text(f"● Online (externo) · 127.0.0.1:{port}/v1")
+            elif state == "starting":
+                sh_ctx.add_class("is-on")
+                sub_ctx.add_class("starting")
+                self.lbl_sub.set_text(f"◐ Carregando {ctx_k} na porta {port}...")
+            else:
+                sh_ctx.remove_class("is-on")
+                self.lbl_sub.set_text(f"○ Desligado · {ctx_k} · Porta {port}")
+
+            for c_val, card in self.mode_cards.items():
+                card.set_active(c_val == ctx)
+
+            if vram_u is not None and vram_t:
+                ratio = max(0.0, min(1.0, vram_u / vram_t))
+                self.lbl_vram.set_text(f"{vram_u:.2f} / {vram_t:.1f} GB")
+                self.bar_vram.set_fraction(ratio)
+                vc = self.bar_vram.get_style_context()
+                if ratio >= 0.90:
+                    vc.remove_class("vram")
+                    vc.add_class("vram-hot")
+                else:
+                    vc.remove_class("vram-hot")
+                    vc.add_class("vram")
+            else:
+                self.lbl_vram.set_text("N/A")
+                self.bar_vram.set_fraction(0.0)
+
+            if ram_u is not None and ram_t and ram_a is not None:
+                self.lbl_ram.set_text(f"{ram_u:.1f} / {ram_t:.1f} GB ({ram_a:.1f}G livres)")
+                self.bar_ram.set_fraction(max(0.0, min(1.0, ram_u / ram_t)))
+            else:
+                self.lbl_ram.set_text("N/A")
+                self.bar_ram.set_fraction(0.0)
+
+        def _on_key(self, _w: Any, ev: Any) -> bool:
+            if ev.keyval == Gdk.KEY_Escape:
+                self.hide()
+                return True
+            return False
+
+        def _on_focus_out(self, *_args: Any) -> bool:
+            self.hide()
+            return False
+
+    class QwenTrayApp:
+        def __init__(self) -> None:
+            self.proc: Optional[subprocess.Popen] = None
+            self.log_fp: Optional[Any] = None
+            self.state: str = "off"
+            self.busy: bool = False
+
+            prof = load_profile()
+            self.port: int = int(prof.get("preferred_port", 8080) or 8080)
+            self.ctx: int = int(prof.get("recommended_ctx", 131072) or 131072)
+
+            self.panel = GlassControlPanel(self)
+
+            self.indicator = AppIndicator.Indicator.new(
+                "qwen4-turing-lab-tray",
+                icons["off"],
+                AppIndicator.IndicatorCategory.APPLICATION_STATUS,
+            )
+            self.indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
+            self.indicator.set_title("Qwen4 Local AI")
+
+            self.menu = Gtk.Menu()
+
+            self.item_panel = Gtk.MenuItem(label="✦ Abrir Painel Glass")
+            self.item_panel.connect("activate", lambda *_: self.panel.toggle_visibility())
+            self.menu.append(self.item_panel)
+            self.indicator.set_secondary_activate_target(self.item_panel)
+
+            self.menu.append(Gtk.SeparatorMenuItem())
+
+            self.item_status = Gtk.MenuItem(label="○ Desligado")
+            self.item_status.set_sensitive(False)
+            self.menu.append(self.item_status)
+
+            self.item_toggle = Gtk.MenuItem(label="▶ Ligar Qwen4")
+            self.item_toggle.connect("activate", lambda *_: self.toggle_server())
+            self.menu.append(self.item_toggle)
+
+            self.menu.append(Gtk.SeparatorMenuItem())
+
+            self.item_web = Gtk.MenuItem(label=f"Abrir Web UI (:{self.port})")
+            self.item_web.connect("activate", lambda *_: self.open_web())
+            self.menu.append(self.item_web)
+
+            self.item_quit = Gtk.MenuItem(label="Sair")
+            self.item_quit.connect("activate", self.on_quit)
+            self.menu.append(self.item_quit)
+
+            self.menu.show_all()
+            self.indicator.set_menu(self.menu)
+
+            self.refresh_async()
+            GLib.timeout_add_seconds(3, self.on_timer)
+
+            if show_on_start:
+                GLib.idle_add(self.panel.toggle_visibility)
+
+        def notify(self, title: str, body: str) -> None:
+            if notify_ok and Notify is not None:
+                try:
+                    n = Notify.Notification.new(title, body, icons.get(self.state if self.state in icons else "on"))
+                    n.show()
+                except Exception:
+                    pass
+
+        def _ctx_short(self) -> str:
+            return f"{self.ctx // 1024}K" if self.ctx >= 1024 else str(self.ctx)
+
+        def apply_ui(
+            self,
+            state: str,
+            vram_u: Optional[float],
+            vram_t: Optional[float],
+            ram_u: Optional[float],
+            ram_a: Optional[float],
+            ram_t: Optional[float],
+        ) -> bool:
+            self.state = state
+            icon_key = "on" if state in ("on", "external") else state
+            self.indicator.set_icon_full(icons[icon_key], f"Qwen4 {state}")
+
+            vram_txt = f" | VRAM {vram_u:.2f}/{vram_t:.1f} GB" if (vram_u is not None and vram_t) else ""
+            if state == "on":
+                self.item_status.set_label(f"● Ligado — {self._ctx_short()} | :{self.port}{vram_txt}")
+                self.item_toggle.set_label("■ Desligar Qwen4")
+                self.item_web.set_sensitive(True)
+            elif state == "external":
+                self.item_status.set_label(f"● Ligado (externo) — :{self.port}{vram_txt}")
+                self.item_toggle.set_label("■ Desligar Qwen4 (externo)")
+                self.item_web.set_sensitive(True)
+            elif state == "starting":
+                self.item_status.set_label(f"◐ Carregando {self._ctx_short()} na porta {self.port}...")
+                self.item_toggle.set_label("■ Cancelar inicializacao")
+                self.item_web.set_sensitive(False)
+            else:
+                self.item_status.set_label(f"○ Desligado — {self._ctx_short()} | :{self.port}{vram_txt}")
+                self.item_toggle.set_label("▶ Ligar Qwen4")
+                self.item_web.set_sensitive(False)
+
+            self.item_web.set_label(f"Abrir Web UI (127.0.0.1:{self.port})")
+            self.panel.update_view(state, self.ctx, self.port, vram_u, vram_t, ram_u, ram_a, ram_t)
+            return False
+
+        def on_timer(self) -> bool:
+            if not self.busy:
+                self.refresh_async()
+            return True
+
+        def refresh_async(self) -> None:
+            def worker() -> None:
+                prof = load_profile()
+                self.port = int(prof.get("preferred_port", self.port) or self.port)
+                saved_ctx = int(prof.get("recommended_ctx", self.ctx) or self.ctx)
+                if saved_ctx != self.ctx:
+                    self.ctx = saved_ctx
+
+                vu, vt = get_vram_usage_gb()
+                ru, ra, rt = get_ram_usage_gb()
+                proc_alive = self.proc is not None and self.proc.poll() is None
+                healthy = probe_server_health(self.port)
+
+                if proc_alive and healthy:
+                    new_state = "on"
+                elif proc_alive:
+                    new_state = "starting"
+                elif healthy:
+                    new_state = "external"
+                else:
+                    if self.proc is not None and self.proc.poll() is not None:
+                        self._close_log()
+                        self.proc = None
+                    new_state = "off"
+
+                GLib.idle_add(self.apply_ui, new_state, vu, vt, ru, ra, rt)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _close_log(self) -> None:
+            if self.log_fp is not None:
+                try:
+                    self.log_fp.close()
+                except Exception:
+                    pass
+                self.log_fp = None
+
+        def _stop_server_sync(self) -> None:
+            if self.proc is not None:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGTERM)
+                except Exception:
+                    try:
+                        self.proc.terminate()
+                    except Exception:
+                        pass
+                try:
+                    self.proc.wait(timeout=6)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(self.proc.pid, signal.SIGKILL)
+                    except Exception:
+                        try:
+                            self.proc.kill()
+                        except Exception:
+                            pass
+                    try:
+                        self.proc.wait(timeout=2)
+                    except Exception:
+                        pass
+                self.proc = None
+                self._close_log()
+
+            if probe_server_health(self.port, timeout_s=0.5):
+                subprocess.run(["pkill", "-x", "llama-server"], stderr=subprocess.DEVNULL)
+                for _ in range(15):
+                    if not probe_server_health(self.port, timeout_s=0.3):
+                        break
+                    time.sleep(0.3)
+
+        def _start_server_sync(self) -> bool:
+            LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            self._close_log()
+            self.log_fp = open(LOG_PATH, "w", encoding="utf-8")
+            cmd = [
+                sys.executable,
+                str(SCRIPT_DIR / "run_safe.py"),
+                "--port",
+                str(self.port),
+                "--ctx",
+                str(self.ctx),
+                "--kv-profile",
+                "auto",
+            ]
+            self.proc = subprocess.Popen(
+                cmd,
+                cwd=str(REPO_ROOT),
+                stdout=self.log_fp,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            for _ in range(180):
+                if self.proc is None or self.proc.poll() is not None:
+                    return False
+                if probe_server_health(self.port, timeout_s=0.6):
+                    return True
+                time.sleep(0.5)
+            return False
+
+        def toggle_server(self) -> None:
+            if self.state in ("on", "external", "starting"):
+                self.stop_async()
+            else:
+                self.start_async()
+
+        def start_async(self) -> None:
+            if self.busy:
+                return
+            self.busy = True
+            vu, vt = get_vram_usage_gb()
+            ru, ra, rt = get_ram_usage_gb()
+            self.apply_ui("starting", vu, vt, ru, ra, rt)
+
+            def worker() -> None:
+                ok = self._start_server_sync()
+                self.busy = False
+                vu2, vt2 = get_vram_usage_gb()
+                ru2, ra2, rt2 = get_ram_usage_gb()
+                if ok:
+                    GLib.idle_add(self.apply_ui, "on", vu2, vt2, ru2, ra2, rt2)
+                    GLib.idle_add(
+                        self.notify,
+                        "Qwen4 Ligado",
+                        f"Pronto em 127.0.0.1:{self.port} ({self._ctx_short()}). Ja pode usar no OpenCode ou navegador!",
+                    )
+                else:
+                    self._stop_server_sync()
+                    GLib.idle_add(self.apply_ui, "off", vu2, vt2, ru2, ra2, rt2)
+                    GLib.idle_add(self.notify, "Falha ao ligar Qwen4", f"Veja o log em {LOG_PATH.name}.")
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def stop_async(self) -> None:
+            self.busy = True
+
+            def worker() -> None:
+                self._stop_server_sync()
+                self.busy = False
+                vu2, vt2 = get_vram_usage_gb()
+                ru2, ra2, rt2 = get_ram_usage_gb()
+                GLib.idle_add(self.apply_ui, "off", vu2, vt2, ru2, ra2, rt2)
+                GLib.idle_add(self.notify, "Qwen4 Desligado", "VRAM e RAM liberadas.")
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def select_mode(self, ctx_val: int) -> None:
+            if ctx_val == self.ctx:
+                return
+            self.ctx = ctx_val
+            save_profile_fields({"recommended_ctx": ctx_val, "kv_profile": "auto", "configured_by_user": True})
+            sync_opencode_context(ctx_val, self.port)
+
+            vu, vt = get_vram_usage_gb()
+            ru, ra, rt = get_ram_usage_gb()
+            was_running = self.state in ("on", "external")
+            if not was_running:
+                self.apply_ui(self.state, vu, vt, ru, ra, rt)
+                self.notify("Modo salvo", f"Proximo boot em {self._ctx_short()} (KV + ClassLRU auto).")
+                return
+
+            if self.busy:
+                return
+            self.busy = True
+            self.apply_ui("starting", vu, vt, ru, ra, rt)
+
+            def worker() -> None:
+                self._stop_server_sync()
+                ok = self._start_server_sync()
+                self.busy = False
+                vu2, vt2 = get_vram_usage_gb()
+                ru2, ra2, rt2 = get_ram_usage_gb()
+                if ok:
+                    GLib.idle_add(self.apply_ui, "on", vu2, vt2, ru2, ra2, rt2)
+                    GLib.idle_add(self.notify, "Qwen4 Recarregado", f"Agora em {self._ctx_short()} na porta {self.port}.")
+                else:
+                    self._stop_server_sync()
+                    GLib.idle_add(self.apply_ui, "off", vu2, vt2, ru2, ra2, rt2)
+                    GLib.idle_add(self.notify, "Falha ao recarregar", f"Veja {LOG_PATH.name}.")
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def open_web(self) -> None:
+            subprocess.Popen(
+                ["xdg-open", f"http://127.0.0.1:{self.port}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+        def copy_api(self) -> None:
+            url = f"http://127.0.0.1:{self.port}/v1"
+            clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            clip.set_text(url, -1)
+            clip.store()
+            self.notify("URL da API copiada", url)
+
+        def open_log(self) -> None:
+            if not LOG_PATH.exists():
+                LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+                LOG_PATH.write_text("[Sem logs ainda — ligue o Qwen4 primeiro]\n", encoding="utf-8")
+            subprocess.Popen(
+                ["xdg-open", str(LOG_PATH)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+        def on_quit(self, _widget: Any) -> None:
+            if self.proc is not None:
+                self._stop_server_sync()
+            try:
+                PID_PATH.unlink(missing_ok=True)
+            except Exception:
+                pass
+            Gtk.main_quit()
+
+    app = QwenTrayApp()
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, lambda: (app.panel.toggle_visibility(), True)[1])
+    signal.signal(signal.SIGINT, lambda *_: app.on_quit(None))
+    signal.signal(signal.SIGTERM, lambda *_: app.on_quit(None))
+    Gtk.main()
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Glass Control Center & System Tray para o Qwen4 Local AI")
+    parser.add_argument("--show", action="store_true", help="Abre o painel flutuante Glass imediatamente")
+    parser.add_argument("--install-autostart", action="store_true", help="Instala no autostart do login e menu de apps")
+    parser.add_argument("--uninstall-autostart", action="store_true", help="Remove do autostart e menu de apps")
+    args = parser.parse_args()
+
+    if args.install_autostart:
+        return install_autostart()
+    if args.uninstall_autostart:
+        return uninstall_autostart()
+    return run_tray(show_on_start=args.show)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

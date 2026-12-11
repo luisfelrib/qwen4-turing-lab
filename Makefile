@@ -17,7 +17,7 @@ NAME ?=
 YES ?= 0
 PROFILE_FILE := results/.hardware_profile.json
 
-.PHONY: help setup install config download doctor doctor-json estimate dry server server-big cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all roofline compare privacy-check clean list-models clean-models
+.PHONY: help setup install config download doctor doctor-json estimate dry server server-big tray tray-install tray-uninstall cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all roofline compare privacy-check clean list-models clean-models
 
 help:
 	@echo ""
@@ -37,6 +37,8 @@ help:
 	@echo "  make full              Sobe o servidor + abre Web no navegador + Chat TUI no terminal"
 	@echo "  make server            Sobe apenas a API local OpenAI-compatible (127.0.0.1:8080, ideal p/ OpenCode)"
 	@echo "  make server-big        Sobe a API local em 256k na VRAM (IQ4_NL + -ictk q8_0, p/ agentes de codigo)"
+	@echo "  make tray              Abre o icone ON/OFF na barra superior (Ubuntu/GNOME, perto do Wi-Fi)"
+	@echo "  make tray-install      Instala o icone no autostart do login + menu de aplicativos"
 	@echo ""
 	@echo "  [3. Diagnostico, Benchmark & Qualidade]"
 	@echo "  make doctor            Diagnostico nao-interativo da maquina + viabilidade"
@@ -110,6 +112,16 @@ server:
 
 server-big:
 	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx 262144 --kv-profile auto
+
+tray:
+	@setsid -f $(PYTHON) scripts/tray_app.py --show </dev/null >/dev/null 2>&1
+	@echo "[OK] Painel Glass e icone do Qwen4 abertos (barra superior perto do Wi-Fi)."
+
+tray-install:
+	@$(PYTHON) scripts/tray_app.py --install-autostart
+
+tray-uninstall:
+	@$(PYTHON) scripts/tray_app.py --uninstall-autostart
 
 cli:
 	@$(PYTHON) scripts/chat_tui.py \
