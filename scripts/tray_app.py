@@ -46,13 +46,122 @@ AUTOSTART_DESKTOP = Path.home() / ".config" / "autostart" / "qwen4-turing-lab-tr
 APP_MENU_DESKTOP = Path.home() / ".local" / "share" / "applications" / "qwen4-turing-lab-tray.desktop"
 OPENCODE_CONFIG = Path.home() / ".config" / "opencode" / "opencode.json"
 
-# (ctx_tokens, titulo_curto, subtitulo, tag_speed)
-CTX_PRESETS: List[Tuple[int, str, str, str]] = [
-    (32768, "32K Turbo", "ClassLRU maximo", "~40 tok/s"),
-    (65536, "64K Equilibrado", "KV Q8 + ClassLRU", "~39 tok/s"),
-    (131072, "128K Sweet Spot", "IQ4 + ClassLRU", "~38 tok/s"),
-    (262144, "256K Ultra-Longo", "IQ4 inteiro VRAM", "~31.5 tok/s"),
+# (ctx_tokens, key_prefix, speed_tag)
+CTX_PRESETS: List[Tuple[int, str, str]] = [
+    (32768, "ctx_32k", "~40 tok/s"),
+    (65536, "ctx_64k", "~39 tok/s"),
+    (131072, "ctx_128k", "~38 tok/s"),
+    (262144, "ctx_256k", "~31.5 tok/s"),
 ]
+
+STRINGS: Dict[str, Dict[str, str]] = {
+    "en": {
+        "panel_title": "Qwen4-35B Local",
+        "section_mode": "MODE / CONTEXT",
+        "section_telemetry": "LIVE TELEMETRY",
+        "ctx_32k_title": "32K Turbo",
+        "ctx_32k_sub": "Max ClassLRU cache",
+        "ctx_64k_title": "64K Balanced",
+        "ctx_64k_sub": "Q8 KV + ClassLRU",
+        "ctx_128k_title": "128K Sweet Spot",
+        "ctx_128k_sub": "IQ4 KV + ClassLRU",
+        "ctx_256k_title": "256K Ultra-Long",
+        "ctx_256k_sub": "Full IQ4 in VRAM",
+        "btn_web": "Web UI",
+        "btn_copy": "Copy API",
+        "btn_log": "Log",
+        "btn_close": "Close",
+        "menu_panel": "✦ Open Glass Panel",
+        "menu_start": "▶ Start Qwen4",
+        "menu_stop": "■ Stop Qwen4",
+        "menu_stop_ext": "■ Stop Qwen4 (external)",
+        "menu_cancel": "■ Cancel startup",
+        "menu_web": "Open Web UI (127.0.0.1:{port})",
+        "menu_quit": "Quit",
+        "status_on": "● Online · {ctx} · 127.0.0.1:{port}/v1",
+        "status_ext": "● Online (external) · 127.0.0.1:{port}/v1",
+        "status_starting": "◐ Loading {ctx} on port {port}...",
+        "status_off": "○ Offline · {ctx} · Port {port}",
+        "tray_on": "● Online — {ctx} | :{port}{vram}",
+        "tray_ext": "● Online (external) — :{port}{vram}",
+        "tray_starting": "◐ Loading {ctx} on port {port}...",
+        "tray_off": "○ Offline — {ctx} | :{port}{vram}",
+        "ram_fmt": "{used:.1f} / {tot:.1f} GB ({avail:.1f}G free)",
+        "notif_on_title": "Qwen4 Online",
+        "notif_on_body": "Ready at 127.0.0.1:{port} ({ctx}). Use with OpenCode or browser!",
+        "notif_fail_title": "Failed to start Qwen4",
+        "notif_fail_body": "Check the log in {log}.",
+        "notif_off_title": "Qwen4 Offline",
+        "notif_off_body": "VRAM and RAM released.",
+        "notif_saved_title": "Mode saved",
+        "notif_saved_body": "Next start will use {ctx} (auto KV + ClassLRU).",
+        "notif_reload_title": "Qwen4 Reloaded",
+        "notif_reload_body": "Now running {ctx} on port {port}.",
+        "notif_reload_fail_title": "Reload failed",
+        "notif_copy_title": "API URL copied",
+        "log_empty": "[No logs yet — start Qwen4 first]\n",
+        "desktop_comment": "ON/OFF Glass Control Center for local Qwen4-35B-A3B",
+    },
+    "pt": {
+        "panel_title": "Qwen4-35B Local",
+        "section_mode": "MODO / CONTEXTO",
+        "section_telemetry": "TELEMETRIA AO VIVO",
+        "ctx_32k_title": "32K Turbo",
+        "ctx_32k_sub": "ClassLRU maximo",
+        "ctx_64k_title": "64K Equilibrado",
+        "ctx_64k_sub": "KV Q8 + ClassLRU",
+        "ctx_128k_title": "128K Sweet Spot",
+        "ctx_128k_sub": "IQ4 + ClassLRU",
+        "ctx_256k_title": "256K Ultra-Longo",
+        "ctx_256k_sub": "IQ4 inteiro VRAM",
+        "btn_web": "Web UI",
+        "btn_copy": "Copiar API",
+        "btn_log": "Log",
+        "btn_close": "Fechar",
+        "menu_panel": "✦ Abrir Painel Glass",
+        "menu_start": "▶ Ligar Qwen4",
+        "menu_stop": "■ Desligar Qwen4",
+        "menu_stop_ext": "■ Desligar Qwen4 (externo)",
+        "menu_cancel": "■ Cancelar inicializacao",
+        "menu_web": "Abrir Web UI (127.0.0.1:{port})",
+        "menu_quit": "Sair",
+        "status_on": "● Online · {ctx} · 127.0.0.1:{port}/v1",
+        "status_ext": "● Online (externo) · 127.0.0.1:{port}/v1",
+        "status_starting": "◐ Carregando {ctx} na porta {port}...",
+        "status_off": "○ Desligado · {ctx} · Porta {port}",
+        "tray_on": "● Ligado — {ctx} | :{port}{vram}",
+        "tray_ext": "● Ligado (externo) — :{port}{vram}",
+        "tray_starting": "◐ Carregando {ctx} na porta {port}...",
+        "tray_off": "○ Desligado — {ctx} | :{port}{vram}",
+        "ram_fmt": "{used:.1f} / {tot:.1f} GB ({avail:.1f}G livres)",
+        "notif_on_title": "Qwen4 Ligado",
+        "notif_on_body": "Pronto em 127.0.0.1:{port} ({ctx}). Ja pode usar no OpenCode ou navegador!",
+        "notif_fail_title": "Falha ao ligar Qwen4",
+        "notif_fail_body": "Veja o log em {log}.",
+        "notif_off_title": "Qwen4 Desligado",
+        "notif_off_body": "VRAM e RAM liberadas.",
+        "notif_saved_title": "Modo salvo",
+        "notif_saved_body": "Proximo boot em {ctx} (KV + ClassLRU auto).",
+        "notif_reload_title": "Qwen4 Recarregado",
+        "notif_reload_body": "Agora em {ctx} na porta {port}.",
+        "notif_reload_fail_title": "Falha ao recarregar",
+        "notif_copy_title": "URL da API copiada",
+        "log_empty": "[Sem logs ainda — ligue o Qwen4 primeiro]\n",
+        "desktop_comment": "Controle ON/OFF e Painel Glass do Qwen4-35B-A3B",
+    },
+}
+
+
+def detect_lang(override: str = "") -> str:
+    """Detecta idioma do sistema (pt_* -> 'pt'; demais -> 'en')."""
+    if override in ("en", "pt"):
+        return override
+    for env_key in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"):
+        val = (os.environ.get(env_key) or "").strip().lower()
+        if val:
+            first = val.split(":")[0]
+            return "pt" if first.startswith("pt") else "en"
+    return "en"
 
 
 def load_profile() -> Dict[str, Any]:
@@ -292,7 +401,8 @@ def generate_tray_icons() -> Dict[str, str]:
     return paths
 
 
-def install_autostart() -> int:
+def install_autostart(lang: str = "") -> int:
+    tr = STRINGS[detect_lang(lang)]
     icons = generate_tray_icons()
     icon_dest_dir = Path.home() / ".local" / "share" / "icons"
     icon_dest_dir.mkdir(parents=True, exist_ok=True)
@@ -307,7 +417,7 @@ def install_autostart() -> int:
         "[Desktop Entry]\n"
         "Type=Application\n"
         "Name=Qwen4 Local AI (Tray)\n"
-        "Comment=Controle ON/OFF e Painel Glass do Qwen4-35B-A3B\n"
+        f"Comment={tr['desktop_comment']}\n"
         f"Exec={sys.executable} {SCRIPT_DIR / 'tray_app.py'}\n"
         f"Path={REPO_ROOT}\n"
         f"Icon={icon_field}\n"
@@ -341,7 +451,8 @@ def uninstall_autostart() -> int:
     return 0
 
 
-def run_tray(show_on_start: bool = False) -> int:
+def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
+    tr = STRINGS[detect_lang(lang_override)]
     # Instancia unica: se ja estiver rodando e passou --show, sinaliza SIGUSR1 para abrir/alternar o painel!
     lock_file = open(LOCK_PATH, "w", encoding="utf-8")
     try:
@@ -712,11 +823,11 @@ def run_tray(show_on_start: bool = False) -> int:
             hdr.pack_start(self.header_icon, False, False, 0)
 
             title_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            self.lbl_title = Gtk.Label(label="Qwen4-35B Local")
+            self.lbl_title = Gtk.Label(label=tr["panel_title"])
             self.lbl_title.set_xalign(0.0)
             self.lbl_title.get_style_context().add_class("title-main")
 
-            self.lbl_sub = Gtk.Label(label="○ Desligado · Porta 1708")
+            self.lbl_sub = Gtk.Label(label=tr["status_off"].format(ctx="...", port=self.ctrl.port))
             self.lbl_sub.set_xalign(0.0)
             self.lbl_sub.get_style_context().add_class("title-sub")
             title_col.pack_start(self.lbl_title, False, False, 0)
@@ -732,7 +843,7 @@ def run_tray(show_on_start: bool = False) -> int:
             self.shell.pack_start(hdr, False, False, 0)
 
             # ── Modos (Grid 2x2 com Gemini Glow Hover) ─────────────────────
-            lbl_m = Gtk.Label(label="MODO / CONTEXTO")
+            lbl_m = Gtk.Label(label=tr["section_mode"])
             lbl_m.set_xalign(0.0)
             lbl_m.get_style_context().add_class("section-label")
             self.shell.pack_start(lbl_m, False, False, 0)
@@ -746,7 +857,7 @@ def run_tray(show_on_start: bool = False) -> int:
             grid.set_margin_start(2)
             grid.set_margin_end(2)
             self.mode_cards: Dict[int, GlowGlassCard] = {}
-            for idx, (ctx_val, title, sub, speed) in enumerate(CTX_PRESETS):
+            for idx, (ctx_val, key_prefix, speed) in enumerate(CTX_PRESETS):
                 box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
                 box.set_margin_top(10)
                 box.set_margin_bottom(10)
@@ -754,7 +865,7 @@ def run_tray(show_on_start: bool = False) -> int:
                 box.set_margin_end(11)
 
                 top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-                lt = Gtk.Label(label=title)
+                lt = Gtk.Label(label=tr[f"{key_prefix}_title"])
                 lt.set_xalign(0.0)
                 lt.get_style_context().add_class("card-title")
                 lb = Gtk.Label(label=speed)
@@ -763,7 +874,7 @@ def run_tray(show_on_start: bool = False) -> int:
                 top_row.pack_start(lt, True, True, 0)
                 top_row.pack_end(lb, False, False, 0)
 
-                ls = Gtk.Label(label=sub)
+                ls = Gtk.Label(label=tr[f"{key_prefix}_sub"])
                 ls.set_xalign(0.0)
                 ls.get_style_context().add_class("card-sub")
 
@@ -781,7 +892,7 @@ def run_tray(show_on_start: bool = False) -> int:
             self.shell.pack_start(grid, False, False, 0)
 
             # ── Telemetria ao vivo (VRAM + RAM) ────────────────────────────
-            lbl_t = Gtk.Label(label="TELEMETRIA AO VIVO")
+            lbl_t = Gtk.Label(label=tr["section_telemetry"])
             lbl_t.set_xalign(0.0)
             lbl_t.get_style_context().add_class("section-label")
             self.shell.pack_start(lbl_t, False, False, 0)
@@ -839,10 +950,10 @@ def run_tray(show_on_start: bool = False) -> int:
                 lbl.get_style_context().add_class("pill-label")
                 return GlowGlassCard(lbl, on_click=cb, radius=11, active=False)
 
-            act_row.pack_start(make_pill("Web UI", self.ctrl.open_web), True, True, 0)
-            act_row.pack_start(make_pill("Copiar API", self.ctrl.copy_api), True, True, 0)
-            act_row.pack_start(make_pill("Log", self.ctrl.open_log), True, True, 0)
-            act_row.pack_start(make_pill("Fechar", self.hide), True, True, 0)
+            act_row.pack_start(make_pill(tr["btn_web"], self.ctrl.open_web), True, True, 0)
+            act_row.pack_start(make_pill(tr["btn_copy"], self.ctrl.copy_api), True, True, 0)
+            act_row.pack_start(make_pill(tr["btn_log"], self.ctrl.open_log), True, True, 0)
+            act_row.pack_start(make_pill(tr["btn_close"], self.hide), True, True, 0)
             self.shell.pack_start(act_row, False, False, 0)
 
         def _set_header_icon(self, state: str) -> None:
@@ -916,18 +1027,18 @@ def run_tray(show_on_start: bool = False) -> int:
             if state == "on":
                 sh_ctx.add_class("is-on")
                 sub_ctx.add_class("online")
-                self.lbl_sub.set_text(f"● Online · {ctx_k} · 127.0.0.1:{port}/v1")
+                self.lbl_sub.set_text(tr["status_on"].format(ctx=ctx_k, port=port))
             elif state == "external":
                 sh_ctx.add_class("is-on")
                 sub_ctx.add_class("online")
-                self.lbl_sub.set_text(f"● Online (externo) · 127.0.0.1:{port}/v1")
+                self.lbl_sub.set_text(tr["status_ext"].format(ctx=ctx_k, port=port))
             elif state == "starting":
                 sh_ctx.add_class("is-on")
                 sub_ctx.add_class("starting")
-                self.lbl_sub.set_text(f"◐ Carregando {ctx_k} na porta {port}...")
+                self.lbl_sub.set_text(tr["status_starting"].format(ctx=ctx_k, port=port))
             else:
                 sh_ctx.remove_class("is-on")
-                self.lbl_sub.set_text(f"○ Desligado · {ctx_k} · Porta {port}")
+                self.lbl_sub.set_text(tr["status_off"].format(ctx=ctx_k, port=port))
 
             for c_val, card in self.mode_cards.items():
                 card.set_active(c_val == ctx)
@@ -948,7 +1059,7 @@ def run_tray(show_on_start: bool = False) -> int:
                 self.bar_vram.set_fraction(0.0)
 
             if ram_u is not None and ram_t and ram_a is not None:
-                self.lbl_ram.set_text(f"{ram_u:.1f} / {ram_t:.1f} GB ({ram_a:.1f}G livres)")
+                self.lbl_ram.set_text(tr["ram_fmt"].format(used=ram_u, tot=ram_t, avail=ram_a))
                 self.bar_ram.set_fraction(max(0.0, min(1.0, ram_u / ram_t)))
             else:
                 self.lbl_ram.set_text("N/A")
@@ -987,28 +1098,28 @@ def run_tray(show_on_start: bool = False) -> int:
 
             self.menu = Gtk.Menu()
 
-            self.item_panel = Gtk.MenuItem(label="✦ Abrir Painel Glass")
+            self.item_panel = Gtk.MenuItem(label=tr["menu_panel"])
             self.item_panel.connect("activate", lambda *_: self.panel.toggle_visibility())
             self.menu.append(self.item_panel)
             self.indicator.set_secondary_activate_target(self.item_panel)
 
             self.menu.append(Gtk.SeparatorMenuItem())
 
-            self.item_status = Gtk.MenuItem(label="○ Desligado")
+            self.item_status = Gtk.MenuItem(label=tr["tray_off"].format(ctx=self._ctx_short(), port=self.port, vram=""))
             self.item_status.set_sensitive(False)
             self.menu.append(self.item_status)
 
-            self.item_toggle = Gtk.MenuItem(label="▶ Ligar Qwen4")
+            self.item_toggle = Gtk.MenuItem(label=tr["menu_start"])
             self.item_toggle.connect("activate", lambda *_: self.toggle_server())
             self.menu.append(self.item_toggle)
 
             self.menu.append(Gtk.SeparatorMenuItem())
 
-            self.item_web = Gtk.MenuItem(label=f"Abrir Web UI (:{self.port})")
+            self.item_web = Gtk.MenuItem(label=tr["menu_web"].format(port=self.port))
             self.item_web.connect("activate", lambda *_: self.open_web())
             self.menu.append(self.item_web)
 
-            self.item_quit = Gtk.MenuItem(label="Sair")
+            self.item_quit = Gtk.MenuItem(label=tr["menu_quit"])
             self.item_quit.connect("activate", self.on_quit)
             self.menu.append(self.item_quit)
 
@@ -1047,23 +1158,23 @@ def run_tray(show_on_start: bool = False) -> int:
 
             vram_txt = f" | VRAM {vram_u:.2f}/{vram_t:.1f} GB" if (vram_u is not None and vram_t) else ""
             if state == "on":
-                self.item_status.set_label(f"● Ligado — {self._ctx_short()} | :{self.port}{vram_txt}")
-                self.item_toggle.set_label("■ Desligar Qwen4")
+                self.item_status.set_label(tr["tray_on"].format(ctx=self._ctx_short(), port=self.port, vram=vram_txt))
+                self.item_toggle.set_label(tr["menu_stop"])
                 self.item_web.set_sensitive(True)
             elif state == "external":
-                self.item_status.set_label(f"● Ligado (externo) — :{self.port}{vram_txt}")
-                self.item_toggle.set_label("■ Desligar Qwen4 (externo)")
+                self.item_status.set_label(tr["tray_ext"].format(ctx=self._ctx_short(), port=self.port, vram=vram_txt))
+                self.item_toggle.set_label(tr["menu_stop_ext"])
                 self.item_web.set_sensitive(True)
             elif state == "starting":
-                self.item_status.set_label(f"◐ Carregando {self._ctx_short()} na porta {self.port}...")
-                self.item_toggle.set_label("■ Cancelar inicializacao")
+                self.item_status.set_label(tr["tray_starting"].format(ctx=self._ctx_short(), port=self.port, vram=vram_txt))
+                self.item_toggle.set_label(tr["menu_cancel"])
                 self.item_web.set_sensitive(False)
             else:
-                self.item_status.set_label(f"○ Desligado — {self._ctx_short()} | :{self.port}{vram_txt}")
-                self.item_toggle.set_label("▶ Ligar Qwen4")
+                self.item_status.set_label(tr["tray_off"].format(ctx=self._ctx_short(), port=self.port, vram=vram_txt))
+                self.item_toggle.set_label(tr["menu_start"])
                 self.item_web.set_sensitive(False)
 
-            self.item_web.set_label(f"Abrir Web UI (127.0.0.1:{self.port})")
+            self.item_web.set_label(tr["menu_web"].format(port=self.port))
             self.panel.update_view(state, self.ctx, self.port, vram_u, vram_t, ram_u, ram_a, ram_t)
             return False
 
@@ -1194,13 +1305,13 @@ def run_tray(show_on_start: bool = False) -> int:
                     GLib.idle_add(self.apply_ui, "on", vu2, vt2, ru2, ra2, rt2)
                     GLib.idle_add(
                         self.notify,
-                        "Qwen4 Ligado",
-                        f"Pronto em 127.0.0.1:{self.port} ({self._ctx_short()}). Ja pode usar no OpenCode ou navegador!",
+                        tr["notif_on_title"],
+                        tr["notif_on_body"].format(port=self.port, ctx=self._ctx_short()),
                     )
                 else:
                     self._stop_server_sync()
                     GLib.idle_add(self.apply_ui, "off", vu2, vt2, ru2, ra2, rt2)
-                    GLib.idle_add(self.notify, "Falha ao ligar Qwen4", f"Veja o log em {LOG_PATH.name}.")
+                    GLib.idle_add(self.notify, tr["notif_fail_title"], tr["notif_fail_body"].format(log=LOG_PATH.name))
 
             threading.Thread(target=worker, daemon=True).start()
 
@@ -1213,7 +1324,7 @@ def run_tray(show_on_start: bool = False) -> int:
                 vu2, vt2 = get_vram_usage_gb()
                 ru2, ra2, rt2 = get_ram_usage_gb()
                 GLib.idle_add(self.apply_ui, "off", vu2, vt2, ru2, ra2, rt2)
-                GLib.idle_add(self.notify, "Qwen4 Desligado", "VRAM e RAM liberadas.")
+                GLib.idle_add(self.notify, tr["notif_off_title"], tr["notif_off_body"])
 
             threading.Thread(target=worker, daemon=True).start()
 
@@ -1229,7 +1340,7 @@ def run_tray(show_on_start: bool = False) -> int:
             was_running = self.state in ("on", "external")
             if not was_running:
                 self.apply_ui(self.state, vu, vt, ru, ra, rt)
-                self.notify("Modo salvo", f"Proximo boot em {self._ctx_short()} (KV + ClassLRU auto).")
+                self.notify(tr["notif_saved_title"], tr["notif_saved_body"].format(ctx=self._ctx_short()))
                 return
 
             if self.busy:
@@ -1245,11 +1356,19 @@ def run_tray(show_on_start: bool = False) -> int:
                 ru2, ra2, rt2 = get_ram_usage_gb()
                 if ok:
                     GLib.idle_add(self.apply_ui, "on", vu2, vt2, ru2, ra2, rt2)
-                    GLib.idle_add(self.notify, "Qwen4 Recarregado", f"Agora em {self._ctx_short()} na porta {self.port}.")
+                    GLib.idle_add(
+                        self.notify,
+                        tr["notif_reload_title"],
+                        tr["notif_reload_body"].format(ctx=self._ctx_short(), port=self.port),
+                    )
                 else:
                     self._stop_server_sync()
                     GLib.idle_add(self.apply_ui, "off", vu2, vt2, ru2, ra2, rt2)
-                    GLib.idle_add(self.notify, "Falha ao recarregar", f"Veja {LOG_PATH.name}.")
+                    GLib.idle_add(
+                        self.notify,
+                        tr["notif_reload_fail_title"],
+                        tr["notif_fail_body"].format(log=LOG_PATH.name),
+                    )
 
             threading.Thread(target=worker, daemon=True).start()
 
@@ -1266,12 +1385,12 @@ def run_tray(show_on_start: bool = False) -> int:
             clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
             clip.set_text(url, -1)
             clip.store()
-            self.notify("URL da API copiada", url)
+            self.notify(tr["notif_copy_title"], url)
 
         def open_log(self) -> None:
             if not LOG_PATH.exists():
                 LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-                LOG_PATH.write_text("[Sem logs ainda — ligue o Qwen4 primeiro]\n", encoding="utf-8")
+                LOG_PATH.write_text(tr["log_empty"], encoding="utf-8")
             subprocess.Popen(
                 ["xdg-open", str(LOG_PATH)],
                 stdout=subprocess.DEVNULL,
@@ -1297,17 +1416,18 @@ def run_tray(show_on_start: bool = False) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Glass Control Center & System Tray para o Qwen4 Local AI")
-    parser.add_argument("--show", action="store_true", help="Abre o painel flutuante Glass imediatamente")
-    parser.add_argument("--install-autostart", action="store_true", help="Instala no autostart do login e menu de apps")
-    parser.add_argument("--uninstall-autostart", action="store_true", help="Remove do autostart e menu de apps")
+    parser = argparse.ArgumentParser(description="Glass Control Center & System Tray for Qwen4 Local AI")
+    parser.add_argument("--show", action="store_true", help="Open the floating Glass panel immediately")
+    parser.add_argument("--lang", choices=["", "en", "pt"], default="", help="UI language override (default: system locale)")
+    parser.add_argument("--install-autostart", action="store_true", help="Install login autostart and app launcher")
+    parser.add_argument("--uninstall-autostart", action="store_true", help="Remove login autostart and app launcher")
     args = parser.parse_args()
 
     if args.install_autostart:
-        return install_autostart()
+        return install_autostart(lang=args.lang)
     if args.uninstall_autostart:
         return uninstall_autostart()
-    return run_tray(show_on_start=args.show)
+    return run_tray(show_on_start=args.show, lang_override=args.lang)
 
 
 if __name__ == "__main__":
