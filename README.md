@@ -34,6 +34,7 @@ Need disk space? `make list-models` shows what is downloaded, and `make clean-mo
 
 ## Latest Updates
 
+- **Optional Cybersec Mode (`make download-cyber-lora`, Glass Panel & Tray Hot-Toggle)** — toggle [Qwen4-35B-A3B-Cyber](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF) ON/OFF live (<100 ms) via a verified **71 MB LoRA** (+0.93 MiB VRAM, defaults to OFF at full speed; ~19 tok/s & 8/8 quality when ON), validated by a deterministic A/B suite (`make quality-cyber`) · [docs/CYBERSEC_MODE.md](docs/CYBERSEC_MODE.md)
 - **Ubuntu/GNOME Glass Control Center & OpenCode Ready (`make tray`, `make server`)** — native top-bar ON/OFF widget with Gemini-style hover glow, live VRAM/RAM bars, 1-click mode switching (32K–256K), and verified multi-turn `tool_calls` for OpenCode · [opencode.example.json](opencode.example.json)
 - **KV `IQ4_NL` + QSA Indexer `Q8_0` (`-ictk q8_0`)** — 128K + ClassLRU (**37.9–39.3 tok/s**), **256K in 6 GB VRAM (31.5 tok/s)**, 6/6 pass at 66.1K tokens (`make big-ctx` / `make quality-long`) · [docs/KV_CACHE_EXPLORATION.md](docs/KV_CACHE_EXPLORATION.md)
 
@@ -208,6 +209,18 @@ Don't want to open a terminal every time you start or stop your local LLM? Insta
 - **Zero-VRAM standby:** boots quietly next to Wi-Fi on login (0 MB VRAM) until you flip the switch ON.
 - **1-click presets (32K / 64K / 128K / 256K):** automatically applies the validated KV + QSA indexer + ClassLRU recipe and keeps `~/.config/opencode/opencode.json` in sync.
 
+### 4. Optional: Cybersec Mode (71 MB LoRA Hot-Toggle)
+
+Need authorized AppSec, CTF, or red-team workflows without downloading another 30 GB model? Download the verified **71 MB** [Qwen4-35B-A3B-Cyber LoRA](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF) (Apache 2.0, SHA-256 checked):
+
+```bash
+make download-cyber-lora   # downloads 71 MB LoRA + verifies SHA256SUMS
+make quality-cyber         # deterministic A/B golden test (OFF vs ON + strict JSON sanity)
+```
+
+- **Instant hot-toggle (defaults to OFF):** enable **Cybersec Mode** before starting or toggle it live (<100 ms via `POST /lora-adapters`) from the **Glass Control Center** or **top-bar tray menu**.
+- **Honest speed tradeoff:** OFF keeps full ClassLRU speed (**~34–40 tok/s**, +0.93 MiB VRAM standby); ON runs at **~19 tok/s** with **8/8 (100%)** on `make quality`. Want full ~38–40 tok/s permanently in Cyber mode? You can also grab the standalone ~30 GB merged GGUF (`make download REPO=sergiogmn/Qwen4-35B-A3B-Cyber-GGUF FILE=Qwen4-35B-A3B-Cyber-IQ4_XS.gguf`). Full details & A/B benchmarks: [docs/CYBERSEC_MODE.md](docs/CYBERSEC_MODE.md).
+
 ---
 
 ## macOS (Apple Silicon) Support
@@ -276,12 +289,14 @@ make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
 | `make server` / `make server-big` | Runs the OpenAI-compatible local API (`127.0.0.1:8080/v1`, `--jinja`, `--alias qwen4-35b-a3b`) — ready for OpenCode, Cline, or Aider (`server-big` = 256K). |
 | `make tray` / `make tray-install` | Opens the native Ubuntu/GNOME top-bar Glass Control Center (ON/OFF switch, 32K–256K presets, live VRAM/RAM) and optionally enables login autostart. |
 | `make download` | Downloads the configured Qwen4 quant, or any GGUF with `REPO=<org/repo> FILE=<file.gguf>`. |
+| `make download-cyber-lora` | Downloads the optional 71 MB `Qwen4-35B-A3B-Cyber` LoRA into `models/lora/` and verifies its official `SHA256SUMS`. |
 | `make list-models` | Lists the models downloaded in `models/` and their disk usage. |
 | `make clean-models` | Deletes every model in `models/`, or just one with `NAME=<folder>`. Asks `[s/N]` first (`YES=1` skips). |
 | `make doctor` / `make estimate` | Non-interactive hardware diagnostics and quantization feasibility table. |
 | `make dry` | Prints the exact safe command and explains every flag without launching anything. |
 | `make bench` | Runs the cgroup-protected reproducible benchmark (`prefill`, `decode`, VRAM, RAM). |
 | `make quality` / `make quality-long` | Runs the 8-prompt fast suite (`eval/prompts.json`) or the 6-probe long-context degradation suite (`LONG_TOKENS=16384\|65536`). |
+| `make quality-cyber` | Runs the golden A/B test (LoRA OFF vs. ON + strict JSON sanity) via `/lora-adapters` and restores the original scale. |
 | `make roofline` | Compiles and runs the SM 7.5 CUDA/DDR4/NVMe roofline micro-benchmark ([engine/poc/roofline_bench.cu](engine/poc/roofline_bench.cu)). Linux + NVIDIA only. |
 | `make compare` | Prints a Markdown comparison table across benchmark JSON runs in `results/`. |
 | `make privacy-check` | Scans all tracked files for accidental local user paths or secrets before pushing. |
@@ -304,12 +319,14 @@ qwen4-turing-lab/
 │   ├── tray_app.py                 # Native Ubuntu/GNOME Glass Control Center & top-bar ON/OFF tray
 │   ├── bench_baseline.py           # Reproducible protected benchmark runner
 │   ├── quality_eval.py             # Deterministic short + long-context degradation evaluator
+│   ├── cyber_eval.py               # Golden A/B validator for Cybersec Mode LoRA (OFF vs ON + JSON sanity)
 │   ├── long_context_suite.py       # 6-probe non-repetitive haystack generator (16K–64K+ tokens)
 │   └── compare_runs.py             # Markdown benchmark comparison generator
 ├── eval/
 │   └── prompts.json                # Curated reasoning, JSON, TypeScript, debug, and Engram tests
 ├── docs/
 │   ├── ARCHITECTURE.md             # Qwen4 MoE + DeltaNet + Engram deep dive & memory hierarchy
+│   ├── CYBERSEC_MODE.md            # Optional 71 MB Cybersec LoRA hot-toggle, A/B validation & merged GGUF guide
 │   ├── KV_CACHE_EXPLORATION.md     # KV IQ4_NL + QSA indexer Q8_0: 128K+ClassLRU (~39 tok/s) & 256K in 6 GB VRAM
 │   ├── PHASE2_VERDICT.md           # Bare-metal roofline report: why ClassLRU wins on x86 vs custom C on ARM NPUs
 │   └── REPLICATE_GUIDE.md          # Adapting to 4 GB–24 GB+ GPUs, Apple Silicon, or other models

@@ -38,6 +38,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 PROFILE_PATH = REPO_ROOT / "results" / ".hardware_profile.json"
 LOG_PATH = REPO_ROOT / "results" / "_tray_server.log"
+CYBER_LORA_PATH = REPO_ROOT / "models" / "lora" / "Qwen4-35B-A3B-Cyber-LoRA.gguf"
 LOCK_PATH = Path(f"/tmp/qwen4-turing-lab-tray-{os.getuid()}.lock")
 PID_PATH = Path(f"/tmp/qwen4-turing-lab-tray-{os.getuid()}.pid")
 ICON_DIR = Path(f"/tmp/qwen4-turing-lab-tray-icons-{os.getuid()}")
@@ -72,10 +73,10 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "btn_log": "Log",
         "btn_close": "Close",
         "menu_panel": "✦ Open Glass Panel",
-        "menu_start": "▶ Start Qwen4",
-        "menu_stop": "■ Stop Qwen4",
-        "menu_stop_ext": "■ Stop Qwen4 (external)",
-        "menu_cancel": "■ Cancel startup",
+        "menu_start": "Qwen4 Local · [OFF]",
+        "menu_stop": "Qwen4 Local · [ON]",
+        "menu_stop_ext": "Qwen4 Local · [ON] (external)",
+        "menu_cancel": "Qwen4 Local · [Loading...]",
         "menu_web": "Open Web UI (127.0.0.1:{port})",
         "menu_quit": "Quit",
         "status_on": "● Online · {ctx} · 127.0.0.1:{port}/v1",
@@ -101,6 +102,33 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "notif_copy_title": "API URL copied",
         "log_empty": "[No logs yet — start Qwen4 first]\n",
         "desktop_comment": "ON/OFF Glass Control Center for local Qwen4-35B-A3B",
+        "cyber_title": "Cybersec Mode",
+        "cyber_warn_pill": "⚠ ~19 tok/s",
+        "cyber_sub_off": "AppSec / Red-team LoRA · Full speed",
+        "cyber_sub_on": "⚠ Active · Reduced speed (~19 tok/s)",
+        "cyber_sub_missing": "LoRA not downloaded · make download-cyber-lora",
+        "cyber_tooltip": (
+            "Cybersec Mode (Qwen4-35B-A3B-Cyber LoRA, 71 MB).\n"
+            "• Instant hot-toggle ON/OFF while server is running (or enable before start).\n"
+            "• Always defaults to OFF.\n"
+            "⚠ Warning: lowers decode speed (~36 → ~19 tok/s) while active."
+        ),
+        "cyber_tooltip_missing": (
+            "Cybersec LoRA (71 MB) is not downloaded yet.\n"
+            "Run: make download-cyber-lora"
+        ),
+        "menu_cyber_off": "Cybersec Mode · [OFF] (⚠ ~19 tok/s)",
+        "menu_cyber_on": "Cybersec Mode · [ON] (⚠ ~19 tok/s)",
+        "menu_cyber_missing": "Cybersec Mode · [not downloaded]",
+        "notif_cyber_on_title": "Cybersec Mode ON",
+        "notif_cyber_on_hot": "Applied live without restart. Warning: ~19 tok/s while active.",
+        "notif_cyber_on_armed": "Armed for next start (warning: ~19 tok/s while active).",
+        "notif_cyber_off_title": "Cybersec Mode OFF",
+        "notif_cyber_off_hot": "Back to full-speed stock Qwen4 (live hot-toggle).",
+        "notif_cyber_off_armed": "Disabled — next start will run full-speed stock Qwen4.",
+        "notif_cyber_ext_title": "Cybersec LoRA not loaded",
+        "notif_cyber_ext_body": "External server started without the LoRA. Restart it from the Tray for hot-toggle.",
+        "notif_cyber_fail_title": "Failed to toggle Cybersec Mode",
     },
     "pt": {
         "panel_title": "Qwen4-35B Local",
@@ -119,10 +147,10 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "btn_log": "Log",
         "btn_close": "Fechar",
         "menu_panel": "✦ Abrir Painel Glass",
-        "menu_start": "▶ Ligar Qwen4",
-        "menu_stop": "■ Desligar Qwen4",
-        "menu_stop_ext": "■ Desligar Qwen4 (externo)",
-        "menu_cancel": "■ Cancelar inicializacao",
+        "menu_start": "Qwen4 Local · [OFF]",
+        "menu_stop": "Qwen4 Local · [ON]",
+        "menu_stop_ext": "Qwen4 Local · [ON] (externo)",
+        "menu_cancel": "Qwen4 Local · [Carregando...]",
         "menu_web": "Abrir Web UI (127.0.0.1:{port})",
         "menu_quit": "Sair",
         "status_on": "● Online · {ctx} · 127.0.0.1:{port}/v1",
@@ -148,6 +176,33 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "notif_copy_title": "URL da API copiada",
         "log_empty": "[Sem logs ainda — ligue o Qwen4 primeiro]\n",
         "desktop_comment": "Controle ON/OFF e Painel Glass do Qwen4-35B-A3B",
+        "cyber_title": "Modo Cybersec",
+        "cyber_warn_pill": "⚠ ~19 tok/s",
+        "cyber_sub_off": "LoRA AppSec / Red-team · Velocidade total",
+        "cyber_sub_on": "⚠ Ativo · Velocidade reduzida (~19 tok/s)",
+        "cyber_sub_missing": "LoRA nao baixado · make download-cyber-lora",
+        "cyber_tooltip": (
+            "Modo Cybersec (LoRA Qwen4-35B-A3B-Cyber, 71 MB).\n"
+            "• Hot-toggle instantaneo ON/OFF com o servidor ligado (ou ative antes de ligar).\n"
+            "• Sempre inicia desligado por padrao.\n"
+            "⚠ Aviso: reduz a velocidade de geracao (~36 → ~19 tok/s) enquanto ligado."
+        ),
+        "cyber_tooltip_missing": (
+            "LoRA Cybersec (71 MB) ainda nao foi baixado.\n"
+            "Rode no terminal: make download-cyber-lora"
+        ),
+        "menu_cyber_off": "Modo Cybersec · [OFF] (⚠ ~19 tok/s)",
+        "menu_cyber_on": "Modo Cybersec · [ON] (⚠ ~19 tok/s)",
+        "menu_cyber_missing": "Modo Cybersec · [nao baixado]",
+        "notif_cyber_on_title": "Modo Cybersec LIGADO",
+        "notif_cyber_on_hot": "Aplicado ao vivo sem reiniciar. Aviso: ~19 tok/s enquanto ativo.",
+        "notif_cyber_on_armed": "Armado para o proximo boot (aviso: ~19 tok/s enquanto ativo).",
+        "notif_cyber_off_title": "Modo Cybersec DESLIGADO",
+        "notif_cyber_off_hot": "Voltou ao Qwen4 puro em velocidade total (hot-toggle ao vivo).",
+        "notif_cyber_off_armed": "Desativado — proximo boot usara Qwen4 puro em velocidade total.",
+        "notif_cyber_ext_title": "LoRA Cybersec nao carregado",
+        "notif_cyber_ext_body": "Servidor externo subiu sem o LoRA. Reinicie pelo Tray para usar hot-toggle.",
+        "notif_cyber_fail_title": "Falha ao alternar Modo Cybersec",
     },
 }
 
@@ -249,6 +304,44 @@ def probe_server_health(port: int, timeout_s: float = 0.8) -> bool:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(f"http://127.0.0.1:{port}/health", timeout=timeout_s) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def probe_lora_state(port: int, timeout_s: float = 0.8) -> Tuple[Optional[int], bool]:
+    """Consulta GET /lora-adapters. Retorna (adapter_id, active) ou (None, False)."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/lora-adapters", timeout=timeout_s) as resp:
+            if resp.status != 200:
+                return None, False
+            data = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(data, list) or not data:
+                return None, False
+            chosen = next(
+                (item for item in data if isinstance(item, dict) and "cyber" in str(item.get("path", "")).lower()),
+                data[0] if isinstance(data[0], dict) else None,
+            )
+            if not isinstance(chosen, dict) or "id" not in chosen:
+                return None, False
+            return int(chosen["id"]), float(chosen.get("scale", 0.0) or 0.0) > 0.01
+    except Exception:
+        return None, False
+
+
+def apply_lora_scale(port: int, adapter_id: int, scale: float, timeout_s: float = 2.0) -> bool:
+    """Alterna o LoRA ao vivo via POST /lora-adapters sem reiniciar o servidor."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    body = json.dumps([{"id": adapter_id, "scale": scale}]).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/lora-adapters",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
             return resp.status == 200
     except Exception:
         return False
@@ -555,6 +648,56 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
         font-family: "Ubuntu", "Inter", "Sans";
         font-size: 10.5px;
     }
+    .card-sub.cyber-active {
+        color: #fcd34d;
+    }
+    .cyber-warn-badge {
+        color: #fbbf24;
+        background-color: rgba(245, 158, 11, 0.14);
+        border: 1px solid rgba(251, 191, 36, 0.34);
+        border-radius: 999px;
+        padding: 1px 7px;
+        font-family: "Ubuntu Mono", "Monospace";
+        font-size: 9.5px;
+        font-weight: 700;
+    }
+    .cyber-warn-badge.active {
+        color: #fef3c7;
+        background-color: rgba(245, 158, 11, 0.30);
+        border: 1px solid rgba(251, 191, 36, 0.80);
+        box-shadow: 0 0 10px rgba(245, 158, 11, 0.35);
+    }
+    switch.cyber-switch {
+        min-width: 46px;
+        min-height: 24px;
+        border-radius: 999px;
+        background-color: rgba(255, 255, 255, 0.10);
+        background-image: none;
+        border: 1px solid rgba(255, 255, 255, 0.20);
+        color: transparent;
+        font-size: 1px;
+        transition: all 220ms ease;
+    }
+    switch.cyber-switch:hover {
+        border: 1px solid rgba(251, 191, 36, 0.78);
+        box-shadow: 0 0 12px rgba(245, 158, 11, 0.38);
+    }
+    switch.cyber-switch:checked {
+        background-image: linear-gradient(135deg, #f59e0b, #ea580c 55%, #a855f7);
+        border: 1px solid rgba(253, 224, 71, 0.80);
+        box-shadow: 0 0 14px rgba(245, 158, 11, 0.50), 0 0 22px rgba(168, 85, 247, 0.26);
+    }
+    switch.cyber-switch slider {
+        min-width: 18px;
+        min-height: 18px;
+        margin: 2px;
+        border-radius: 999px;
+        background-color: #f8fafc;
+        background-image: none;
+        border: none;
+        box-shadow: 0 1px 4px rgba(0, 0, 0, 0.40);
+        transition: all 200ms ease;
+    }
     .card-badge {
         color: #7dd3fc;
         font-family: "Ubuntu Mono", "Monospace";
@@ -784,6 +927,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             super().__init__(type=Gtk.WindowType.TOPLEVEL)
             self.ctrl = controller
             self._syncing_switch = False
+            self._syncing_cyber = False
 
             self.set_title("Qwen4 Control Center")
             self.set_decorated(False)
@@ -891,6 +1035,46 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 grid.attach(card, idx % 2, idx // 2, 1, 1)
             self.shell.pack_start(grid, False, False, 0)
 
+            # ── Cybersec Mode (LoRA hot-toggle + aviso de velocidade) ──────
+            cyber_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            cyber_row.set_margin_top(9)
+            cyber_row.set_margin_bottom(9)
+            cyber_row.set_margin_start(12)
+            cyber_row.set_margin_end(12)
+
+            cyber_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            cyber_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+            self.lbl_cyber_title = Gtk.Label(label=tr["cyber_title"])
+            self.lbl_cyber_title.set_xalign(0.0)
+            self.lbl_cyber_title.get_style_context().add_class("card-title")
+
+            self.lbl_cyber_warn = Gtk.Label(label=tr["cyber_warn_pill"])
+            self.lbl_cyber_warn.get_style_context().add_class("cyber-warn-badge")
+            self.lbl_cyber_warn.set_tooltip_text(tr["cyber_tooltip"])
+
+            cyber_hdr.pack_start(self.lbl_cyber_title, False, False, 0)
+            cyber_hdr.pack_start(self.lbl_cyber_warn, False, False, 0)
+
+            self.lbl_cyber_sub = Gtk.Label(label=tr["cyber_sub_off"])
+            self.lbl_cyber_sub.set_xalign(0.0)
+            self.lbl_cyber_sub.get_style_context().add_class("card-sub")
+
+            cyber_text.pack_start(cyber_hdr, False, False, 0)
+            cyber_text.pack_start(self.lbl_cyber_sub, False, False, 0)
+
+            self.cyber_switch = Gtk.Switch()
+            self.cyber_switch.set_valign(Gtk.Align.CENTER)
+            self.cyber_switch.get_style_context().add_class("cyber-switch")
+            self.cyber_switch.set_tooltip_text(tr["cyber_tooltip"])
+            self.cyber_switch.connect("state-set", self._on_cyber_toggled)
+
+            cyber_row.pack_start(cyber_text, True, True, 0)
+            cyber_row.pack_end(self.cyber_switch, False, False, 0)
+
+            self.cyber_card = GlowGlassCard(cyber_row, on_click=None, radius=13, active=False)
+            self.cyber_card.set_tooltip_text(tr["cyber_tooltip"])
+            self.shell.pack_start(self.cyber_card, False, False, 0)
+
             # ── Telemetria ao vivo (VRAM + RAM) ────────────────────────────
             lbl_t = Gtk.Label(label=tr["section_telemetry"])
             lbl_t.set_xalign(0.0)
@@ -975,6 +1159,12 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 self.ctrl.stop_async()
             return True
 
+        def _on_cyber_toggled(self, _sw: Any, desired: bool) -> bool:
+            if self._syncing_cyber:
+                return False
+            self.ctrl.set_cyber_mode_async(desired)
+            return True
+
         def position_top_right(self) -> None:
             display = Gdk.Display.get_default()
             mon = display.get_primary_monitor() or display.get_monitor(0)
@@ -1003,6 +1193,8 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             ram_u: Optional[float],
             ram_a: Optional[float],
             ram_t: Optional[float],
+            cyber_on: bool = False,
+            cyber_available: bool = False,
         ) -> None:
             self._syncing_switch = True
             try:
@@ -1024,24 +1216,60 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             sub_ctx.remove_class("starting")
 
             ctx_k = f"{ctx // 1024}K" if ctx >= 1024 else str(ctx)
+            cyber_tag = " · Cyber ⚠" if cyber_on else ""
             if state == "on":
                 sh_ctx.add_class("is-on")
                 sub_ctx.add_class("online")
-                self.lbl_sub.set_text(tr["status_on"].format(ctx=ctx_k, port=port))
+                self.lbl_sub.set_text(tr["status_on"].format(ctx=ctx_k, port=port) + cyber_tag)
             elif state == "external":
                 sh_ctx.add_class("is-on")
                 sub_ctx.add_class("online")
-                self.lbl_sub.set_text(tr["status_ext"].format(ctx=ctx_k, port=port))
+                self.lbl_sub.set_text(tr["status_ext"].format(ctx=ctx_k, port=port) + cyber_tag)
             elif state == "starting":
                 sh_ctx.add_class("is-on")
                 sub_ctx.add_class("starting")
-                self.lbl_sub.set_text(tr["status_starting"].format(ctx=ctx_k, port=port))
+                self.lbl_sub.set_text(tr["status_starting"].format(ctx=ctx_k, port=port) + cyber_tag)
             else:
                 sh_ctx.remove_class("is-on")
-                self.lbl_sub.set_text(tr["status_off"].format(ctx=ctx_k, port=port))
+                self.lbl_sub.set_text(tr["status_off"].format(ctx=ctx_k, port=port) + cyber_tag)
 
             for c_val, card in self.mode_cards.items():
                 card.set_active(c_val == ctx)
+
+            # Atualiza card do Cybersec Mode (switch, aviso e tooltip)
+            self._syncing_cyber = True
+            try:
+                eff_cyber = bool(cyber_on and cyber_available)
+                self.cyber_switch.set_sensitive(cyber_available and state != "starting")
+                self.cyber_switch.set_active(eff_cyber)
+                self.cyber_switch.set_state(eff_cyber)
+            finally:
+                self._syncing_cyber = False
+
+            self.cyber_card.set_active(bool(cyber_on and cyber_available))
+            warn_ctx = self.lbl_cyber_warn.get_style_context()
+            csub_ctx = self.lbl_cyber_sub.get_style_context()
+            if not cyber_available:
+                warn_ctx.remove_class("active")
+                csub_ctx.remove_class("cyber-active")
+                self.lbl_cyber_sub.set_text(tr["cyber_sub_missing"])
+                self.cyber_card.set_tooltip_text(tr["cyber_tooltip_missing"])
+                self.cyber_switch.set_tooltip_text(tr["cyber_tooltip_missing"])
+                self.lbl_cyber_warn.set_tooltip_text(tr["cyber_tooltip_missing"])
+            elif cyber_on:
+                warn_ctx.add_class("active")
+                csub_ctx.add_class("cyber-active")
+                self.lbl_cyber_sub.set_text(tr["cyber_sub_on"])
+                self.cyber_card.set_tooltip_text(tr["cyber_tooltip"])
+                self.cyber_switch.set_tooltip_text(tr["cyber_tooltip"])
+                self.lbl_cyber_warn.set_tooltip_text(tr["cyber_tooltip"])
+            else:
+                warn_ctx.remove_class("active")
+                csub_ctx.remove_class("cyber-active")
+                self.lbl_cyber_sub.set_text(tr["cyber_sub_off"])
+                self.cyber_card.set_tooltip_text(tr["cyber_tooltip"])
+                self.cyber_switch.set_tooltip_text(tr["cyber_tooltip"])
+                self.lbl_cyber_warn.set_tooltip_text(tr["cyber_tooltip"])
 
             if vram_u is not None and vram_t:
                 ratio = max(0.0, min(1.0, vram_u / vram_t))
@@ -1081,6 +1309,10 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             self.log_fp: Optional[Any] = None
             self.state: str = "off"
             self.busy: bool = False
+            self.cyber_mode: bool = False  # Default sempre OFF (preserva velocidade maxima)
+            self.cyber_available: bool = CYBER_LORA_PATH.exists()
+            self._syncing_toggle_menu: bool = False
+            self._syncing_cyber_menu: bool = False
 
             prof = load_profile()
             self.port: int = int(prof.get("preferred_port", 8080) or 8080)
@@ -1109,9 +1341,18 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             self.item_status.set_sensitive(False)
             self.menu.append(self.item_status)
 
-            self.item_toggle = Gtk.MenuItem(label=tr["menu_start"])
-            self.item_toggle.connect("activate", lambda *_: self.toggle_server())
+            self.item_toggle = Gtk.CheckMenuItem(label=tr["menu_start"])
+            self.item_toggle.set_active(False)
+            self.item_toggle.connect("toggled", self._on_menu_server_toggled)
             self.menu.append(self.item_toggle)
+
+            self.item_cyber = Gtk.CheckMenuItem(
+                label=tr["menu_cyber_off"] if self.cyber_available else tr["menu_cyber_missing"]
+            )
+            self.item_cyber.set_active(False)
+            self.item_cyber.set_sensitive(self.cyber_available)
+            self.item_cyber.connect("toggled", self._on_menu_cyber_toggled)
+            self.menu.append(self.item_cyber)
 
             self.menu.append(Gtk.SeparatorMenuItem())
 
@@ -1143,6 +1384,20 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
         def _ctx_short(self) -> str:
             return f"{self.ctx // 1024}K" if self.ctx >= 1024 else str(self.ctx)
 
+        def _on_menu_server_toggled(self, item: Any) -> None:
+            if self._syncing_toggle_menu:
+                return
+            desired = bool(item.get_active())
+            if desired and self.state == "off":
+                self.start_async()
+            elif (not desired) and self.state in ("on", "external", "starting"):
+                self.stop_async()
+
+        def _on_menu_cyber_toggled(self, item: Any) -> None:
+            if self._syncing_cyber_menu:
+                return
+            self.set_cyber_mode_async(bool(item.get_active()))
+
         def apply_ui(
             self,
             state: str,
@@ -1157,25 +1412,70 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             self.indicator.set_icon_full(icons[icon_key], f"Qwen4 {state}")
 
             vram_txt = f" | VRAM {vram_u:.2f}/{vram_t:.1f} GB" if (vram_u is not None and vram_t) else ""
+            cyber_tray = " | Cyber ⚠" if (self.cyber_mode and self.cyber_available) else ""
             if state == "on":
-                self.item_status.set_label(tr["tray_on"].format(ctx=self._ctx_short(), port=self.port, vram=vram_txt))
-                self.item_toggle.set_label(tr["menu_stop"])
+                self.item_status.set_label(
+                    tr["tray_on"].format(ctx=self._ctx_short(), port=self.port, vram=vram_txt) + cyber_tray
+                )
+                toggle_lbl = tr["menu_stop"]
+                toggle_checked = True
                 self.item_web.set_sensitive(True)
             elif state == "external":
-                self.item_status.set_label(tr["tray_ext"].format(ctx=self._ctx_short(), port=self.port, vram=vram_txt))
-                self.item_toggle.set_label(tr["menu_stop_ext"])
+                self.item_status.set_label(
+                    tr["tray_ext"].format(ctx=self._ctx_short(), port=self.port, vram=vram_txt) + cyber_tray
+                )
+                toggle_lbl = tr["menu_stop_ext"]
+                toggle_checked = True
                 self.item_web.set_sensitive(True)
             elif state == "starting":
-                self.item_status.set_label(tr["tray_starting"].format(ctx=self._ctx_short(), port=self.port, vram=vram_txt))
-                self.item_toggle.set_label(tr["menu_cancel"])
+                self.item_status.set_label(
+                    tr["tray_starting"].format(ctx=self._ctx_short(), port=self.port, vram=vram_txt) + cyber_tray
+                )
+                toggle_lbl = tr["menu_cancel"]
+                toggle_checked = True
                 self.item_web.set_sensitive(False)
             else:
-                self.item_status.set_label(tr["tray_off"].format(ctx=self._ctx_short(), port=self.port, vram=vram_txt))
-                self.item_toggle.set_label(tr["menu_start"])
+                self.item_status.set_label(
+                    tr["tray_off"].format(ctx=self._ctx_short(), port=self.port, vram=vram_txt) + cyber_tray
+                )
+                toggle_lbl = tr["menu_start"]
+                toggle_checked = False
                 self.item_web.set_sensitive(False)
 
+            self._syncing_toggle_menu = True
+            try:
+                self.item_toggle.set_label(toggle_lbl)
+                self.item_toggle.set_active(toggle_checked)
+            finally:
+                self._syncing_toggle_menu = False
+
+            self._syncing_cyber_menu = True
+            try:
+                if not self.cyber_available:
+                    cyber_lbl = tr["menu_cyber_missing"]
+                elif self.cyber_mode:
+                    cyber_lbl = tr["menu_cyber_on"]
+                else:
+                    cyber_lbl = tr["menu_cyber_off"]
+                self.item_cyber.set_label(cyber_lbl)
+                self.item_cyber.set_sensitive(self.cyber_available and state != "starting")
+                self.item_cyber.set_active(bool(self.cyber_mode and self.cyber_available))
+            finally:
+                self._syncing_cyber_menu = False
+
             self.item_web.set_label(tr["menu_web"].format(port=self.port))
-            self.panel.update_view(state, self.ctx, self.port, vram_u, vram_t, ram_u, ram_a, ram_t)
+            self.panel.update_view(
+                state,
+                self.ctx,
+                self.port,
+                vram_u,
+                vram_t,
+                ram_u,
+                ram_a,
+                ram_t,
+                cyber_on=self.cyber_mode,
+                cyber_available=self.cyber_available,
+            )
             return False
 
         def on_timer(self) -> bool:
@@ -1193,6 +1493,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
 
                 vu, vt = get_vram_usage_gb()
                 ru, ra, rt = get_ram_usage_gb()
+                self.cyber_available = CYBER_LORA_PATH.exists()
                 proc_alive = self.proc is not None and self.proc.poll() is None
                 healthy = probe_server_health(self.port)
 
@@ -1207,6 +1508,13 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                         self._close_log()
                         self.proc = None
                     new_state = "off"
+
+                if healthy:
+                    lora_id, lora_active = probe_lora_state(self.port)
+                    if lora_id is not None:
+                        self.cyber_mode = lora_active
+                    elif new_state == "external":
+                        self.cyber_mode = False
 
                 GLib.idle_add(self.apply_ui, new_state, vu, vt, ru, ra, rt)
 
@@ -1257,6 +1565,11 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
             self._close_log()
             self.log_fp = open(LOG_PATH, "w", encoding="utf-8")
+            self.cyber_available = CYBER_LORA_PATH.exists()
+            if self.cyber_available:
+                cyber_arg = "on" if self.cyber_mode else "standby"
+            else:
+                cyber_arg = "off"
             cmd = [
                 sys.executable,
                 str(SCRIPT_DIR / "run_safe.py"),
@@ -1266,6 +1579,8 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 str(self.ctx),
                 "--kv-profile",
                 "auto",
+                "--cyber-mode",
+                cyber_arg,
             ]
             self.proc = subprocess.Popen(
                 cmd,
@@ -1320,6 +1635,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
 
             def worker() -> None:
                 self._stop_server_sync()
+                self.cyber_mode = False
                 self.busy = False
                 vu2, vt2 = get_vram_usage_gb()
                 ru2, ra2, rt2 = get_ram_usage_gb()
@@ -1369,6 +1685,97 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                         tr["notif_reload_fail_title"],
                         tr["notif_fail_body"].format(log=LOG_PATH.name),
                     )
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def set_cyber_mode_async(self, desired: bool) -> None:
+            if self.busy:
+                return
+            self.cyber_available = CYBER_LORA_PATH.exists()
+            if not self.cyber_available:
+                self.cyber_mode = False
+                vu, vt = get_vram_usage_gb()
+                ru, ra, rt = get_ram_usage_gb()
+                self.apply_ui(self.state, vu, vt, ru, ra, rt)
+                self.notify(tr["cyber_title"], tr["cyber_tooltip_missing"])
+                return
+
+            # Servidor desligado: arma para o proximo start (sem reiniciar nada)
+            if self.state == "off":
+                self.cyber_mode = desired
+                vu, vt = get_vram_usage_gb()
+                ru, ra, rt = get_ram_usage_gb()
+                self.apply_ui("off", vu, vt, ru, ra, rt)
+                if desired:
+                    self.notify(tr["notif_cyber_on_title"], tr["notif_cyber_on_armed"])
+                else:
+                    self.notify(tr["notif_cyber_off_title"], tr["notif_cyber_off_armed"])
+                return
+
+            if self.state not in ("on", "external"):
+                return
+
+            # Servidor ligado: tenta hot-toggle instantaneo via POST /lora-adapters
+            self.busy = True
+
+            def worker() -> None:
+                lora_id, _cur_active = probe_lora_state(self.port, timeout_s=1.2)
+                if lora_id is not None:
+                    ok = apply_lora_scale(self.port, lora_id, 1.0 if desired else 0.0, timeout_s=3.0)
+                    self.busy = False
+                    vu2, vt2 = get_vram_usage_gb()
+                    ru2, ra2, rt2 = get_ram_usage_gb()
+                    if ok:
+                        self.cyber_mode = desired
+                        GLib.idle_add(self.apply_ui, self.state, vu2, vt2, ru2, ra2, rt2)
+                        if desired:
+                            GLib.idle_add(self.notify, tr["notif_cyber_on_title"], tr["notif_cyber_on_hot"])
+                        else:
+                            GLib.idle_add(self.notify, tr["notif_cyber_off_title"], tr["notif_cyber_off_hot"])
+                    else:
+                        GLib.idle_add(self.apply_ui, self.state, vu2, vt2, ru2, ra2, rt2)
+                        GLib.idle_add(
+                            self.notify,
+                            tr["notif_cyber_fail_title"],
+                            tr["notif_fail_body"].format(log=LOG_PATH.name),
+                        )
+                    return
+
+                # Servidor rodando sem o LoRA armado (ex: subiu antes do download ou servidor externo)
+                if self.state == "on" and self.proc is not None:
+                    self.cyber_mode = desired
+                    GLib.idle_add(
+                        self.apply_ui, "starting", *get_vram_usage_gb(), *get_ram_usage_gb()
+                    )
+                    self._stop_server_sync()
+                    ok = self._start_server_sync()
+                    self.busy = False
+                    vu2, vt2 = get_vram_usage_gb()
+                    ru2, ra2, rt2 = get_ram_usage_gb()
+                    if ok:
+                        GLib.idle_add(self.apply_ui, "on", vu2, vt2, ru2, ra2, rt2)
+                        GLib.idle_add(
+                            self.notify,
+                            tr["notif_cyber_on_title"] if desired else tr["notif_cyber_off_title"],
+                            tr["notif_cyber_on_hot"] if desired else tr["notif_cyber_off_hot"],
+                        )
+                    else:
+                        self._stop_server_sync()
+                        self.cyber_mode = False
+                        GLib.idle_add(self.apply_ui, "off", vu2, vt2, ru2, ra2, rt2)
+                        GLib.idle_add(
+                            self.notify,
+                            tr["notif_cyber_fail_title"],
+                            tr["notif_fail_body"].format(log=LOG_PATH.name),
+                        )
+                    return
+
+                self.busy = False
+                self.cyber_mode = False
+                vu2, vt2 = get_vram_usage_gb()
+                ru2, ra2, rt2 = get_ram_usage_gb()
+                GLib.idle_add(self.apply_ui, self.state, vu2, vt2, ru2, ra2, rt2)
+                GLib.idle_add(self.notify, tr["notif_cyber_ext_title"], tr["notif_cyber_ext_body"])
 
             threading.Thread(target=worker, daemon=True).start()
 

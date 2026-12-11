@@ -5,9 +5,11 @@ REPO ?=
 FILE ?=
 CTX ?= 0
 KV_PROFILE ?=
+CYBER ?= off
 PORT ?= 0
 LABEL ?= baseline-ik-llama
 API_URL ?= http://127.0.0.1:8080/v1/chat/completions
+BASE_URL ?=
 QUALITY_MODE ?= short
 LONG_TOKENS ?= 16384
 NGL ?= 99
@@ -17,7 +19,7 @@ NAME ?=
 YES ?= 0
 PROFILE_FILE := results/.hardware_profile.json
 
-.PHONY: help setup install config download doctor doctor-json estimate dry server server-big tray tray-install tray-uninstall cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all roofline compare privacy-check clean list-models clean-models
+.PHONY: help setup install config download download-cyber-lora doctor doctor-json estimate dry server server-big tray tray-install tray-uninstall cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all quality-cyber roofline compare privacy-check clean list-models clean-models
 
 help:
 	@echo ""
@@ -45,12 +47,14 @@ help:
 	@echo "  make estimate          Tabela de quantizacoes (VRAM/RAM/NVMe vs qualidade)"
 	@echo "  make dry               Opcional: mostra as flags geradas sem subir nada"
 	@echo "  make download          Baixa o quant configurado (ou QUANT=UD-IQ2_XXS)"
+	@echo "  make download-cyber-lora Baixa o Cybersec LoRA (71 MB) com verificacao SHA256"
 	@echo "  make download REPO=<org/repo> FILE=<arquivo.gguf>  Baixa qualquer GGUF do Hugging Face"
 	@echo "                         (depois: make cli MODEL=models/<repo>/<arquivo.gguf>)"
 	@echo "  make bench             Benchmark protegido (cgroup + -dple -dexp + choom)"
 	@echo "  make quality           Suite de 8 prompts rapidos de qualidade contra o servidor local"
 	@echo "  make quality-long      Suite de contexto longo (~$(LONG_TOKENS) tokens: recall, distratores K, temporal, multi-hop V, code)"
 	@echo "  make quality-all       Roda suite rapida (8) + contexto longo (6) na mesma execucao"
+	@echo "  make quality-cyber     Teste golden A/B (OFF vs ON) do Cybersec LoRA via /lora-adapters"
 	@echo "  make roofline          Compila e roda o micro-benchmark CUDA/DDR4/NVMe (Fase 2 PoC, so Linux+NVIDIA)"
 	@echo "  make compare           Compara JSONs de benchmark em results/ lado a lado"
 	@echo "  make privacy-check     Garante zero paths pessoais ou segredos antes do git push"
@@ -81,7 +85,15 @@ estimate:
 	@$(PYTHON) scripts/doctor.py --mode estimate
 
 dry:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --dry-run
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --cyber-mode "$(CYBER)" --dry-run
+
+download-cyber-lora:
+	@mkdir -p models/lora
+	@echo "[INFO] Downloading Qwen4-35B-A3B-Cyber-LoRA.gguf (~71 MB) + SHA256SUMS..."
+	@curl -fL --retry 3 "https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF/resolve/main/SHA256SUMS" -o models/lora/Qwen4-35B-A3B-Cyber.SHA256SUMS
+	@curl -fL --retry 3 "https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF/resolve/main/Qwen4-35B-A3B-Cyber-LoRA.gguf" -o models/lora/Qwen4-35B-A3B-Cyber-LoRA.gguf
+	@$(PYTHON) -c "import hashlib, pathlib, sys; p = pathlib.Path('models/lora/Qwen4-35B-A3B-Cyber-LoRA.gguf'); sums = pathlib.Path('models/lora/Qwen4-35B-A3B-Cyber.SHA256SUMS').read_text(encoding='utf-8'); expected = next((l.split()[0] for l in sums.splitlines() if 'Qwen4-35B-A3B-Cyber-LoRA.gguf' in l), ''); actual = hashlib.sha256(p.read_bytes()).hexdigest(); ok = bool(expected) and actual == expected; (print(f'[OK] SHA256 verified: {actual}') if ok else (p.unlink(missing_ok=True), print(f'[ERROR] SHA256 mismatch: expected={expected} actual={actual}'), sys.exit(1)))"
+	@echo "[OK] Ready! Toggle Cybersec Mode in Glass Panel / Tray or run: make server CYBER=on"
 
 download:
 	@if [ -n "$(REPO)" ]; then \
@@ -108,10 +120,10 @@ download:
 	fi
 
 server:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)"
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --cyber-mode "$(CYBER)"
 
 server-big:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx 262144 --kv-profile auto
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx 262144 --kv-profile auto --cyber-mode "$(CYBER)"
 
 tray:
 	@setsid -f $(PYTHON) scripts/tray_app.py --show </dev/null >/dev/null 2>&1
@@ -204,6 +216,9 @@ quality-all:
 		--mode all \
 		--long-tokens "$(LONG_TOKENS)" \
 		--label "quality-all-$(LABEL)"
+
+quality-cyber:
+	@$(PYTHON) scripts/cyber_eval.py --base-url "$(BASE_URL)"
 
 compare:
 	@$(PYTHON) scripts/compare_runs.py

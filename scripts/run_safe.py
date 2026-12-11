@@ -124,6 +124,8 @@ DISPLAY_HEADROOM_GB = 0.85  # Margem extra para monitor/desktop/compositor nao e
 DEFAULT_RAM_HEADROOM_GB = 6.0  # Folga obrigatoria de RAM pro SO/tmux/browser
 MOE_CACHE_CPU_SHARE = "0.92"  # Roofline: evita entupir PCIe 3.0 (12 GB/s) mantendo 92% dos misses na DDR4
 KV_PROFILE_CHOICES = ("auto", "iq4_nl", "q4_0", "q6_q4", "q8_0", "f16")
+CYBER_MODE_CHOICES = ("off", "standby", "on")
+CYBER_LORA_DEFAULT_PATH = Path("models/lora/Qwen4-35B-A3B-Cyber-LoRA.gguf")
 
 
 METAL_OS_HEADROOM_GB = 1.0  # Margem no working set Metal p/ WindowServer/apps
@@ -514,6 +516,8 @@ def build_command(
     kv_profile: str,
     extra_args: List[str],
     qwen4: bool = True,
+    cyber_mode: str = "off",
+    cyber_lora_path: Optional[Path] = None,
 ) -> Tuple[List[str], List[Tuple[str, str]]]:
     """Monta comando seguro + lista explicativa (flag, motivo)."""
     # Quando o binario ainda nao existe (dry-run), usa conjunto padrao do engine alvo
@@ -541,6 +545,9 @@ def build_command(
                 "--moe-cache-mib",
                 "--moe-cache-policy",
                 "--moe-cache-cpu-share",
+                "--lora",
+                "--lora-scaled",
+                "--lora-init-without-apply",
                 "--jinja",
                 "--alias",
                 "--reasoning",
@@ -562,6 +569,9 @@ def build_command(
             "--lazy-mode",
             "-ctk",
             "-ctv",
+            "--lora",
+            "--lora-scaled",
+            "--lora-init-without-apply",
             "--jinja",
             "--alias",
             "--reasoning",
@@ -711,6 +721,34 @@ def build_command(
             )
         )
 
+    # Cybersec Mode LoRA (opcional, somente Qwen4): on (ativo no boot) ou standby (hot-toggle via POST /lora-adapters)
+    already_lora = any(f in extra_args for f in ("--lora", "--lora-scaled"))
+    if qwen4 and (not already_lora) and cyber_lora_path is not None and has_flag("--lora"):
+        if cyber_mode == "on":
+            cmd.extend(["--lora", str(cyber_lora_path)])
+            explanations.append(
+                (
+                    f"--lora {cyber_lora_path.name}",
+                    "Cybersec Mode ATIVO no boot (LoRA AppSec/Red-team, +0.9 MiB VRAM; reduz decode para ~19 tok/s).",
+                )
+            )
+        elif cyber_mode == "standby" and mode == "server" and has_flag("--lora-scaled"):
+            cmd.extend(["--lora-scaled", str(cyber_lora_path), "0.0"])
+            explanations.append(
+                (
+                    f"--lora-scaled {cyber_lora_path.name} 0.0",
+                    "Cybersec Mode em standby (scale=0.0 real em /lora-adapters, velocidade total; hot-toggle via POST /lora-adapters).",
+                )
+            )
+        elif cyber_mode == "standby" and mode == "server" and has_flag("--lora-init-without-apply"):
+            cmd.extend(["--lora", str(cyber_lora_path), "--lora-init-without-apply"])
+            explanations.append(
+                (
+                    f"--lora {cyber_lora_path.name} (standby)",
+                    "Cybersec Mode em standby (velocidade total; hot-toggle instantaneo via POST /lora-adapters).",
+                )
+            )
+
     if extra_args:
         cmd.extend(extra_args)
         explanations.append((" ".join(extra_args), "Flags extras informadas manualmente pelo usuario."))
@@ -738,6 +776,17 @@ def main() -> int:
     parser.add_argument("--moe-cache-mib", type=int, default=-1, help="-1 = automatico (usa VRAM sobrando apos ctx+monitor); 0 = desativado")
     parser.add_argument("--ram-headroom", type=float, default=-1.0, help="Folga minima de RAM livre (GiB; padrao: perfil ou 6.0)")
     parser.add_argument("--no-cgroup", action="store_true", help="Desativa teto rigido via systemd-run cgroup v2")
+    parser.add_argument(
+        "--cyber-mode",
+        choices=list(CYBER_MODE_CHOICES),
+        default="off",
+        help="Cybersec LoRA (Qwen4): off (padrao), standby (carrega scale=0 p/ hot-toggle) ou on (ativo no boot)",
+    )
+    parser.add_argument(
+        "--cyber-lora",
+        default=str(CYBER_LORA_DEFAULT_PATH),
+        help="Caminho do arquivo GGUF do Cybersec LoRA",
+    )
     parser.add_argument("--extra-args", default="", help="Flags extras opcionais")
     parser.add_argument("--allow-unsafe", action="store_true", help="Permite continuar mesmo com combinacoes bloqueadas")
     parser.add_argument("--dry-run", action="store_true", help="Apenas exibe o plano, guardrails e comando sem executar")
@@ -818,6 +867,23 @@ def main() -> int:
         gpu, mem, storage, model_path, ctx_size, kv_profile, extra_list, args.allow_unsafe, qwen4=qwen4
     )
 
+    cyber_lora_path = Path(args.cyber_lora) if args.cyber_lora else CYBER_LORA_DEFAULT_PATH
+    effective_cyber_mode = args.cyber_mode
+    if effective_cyber_mode != "off" and not qwen4:
+        warnings.append("Cybersec LoRA e exclusivo do Qwen4-35B-A3B — ignorado em modelo GGUF generico.")
+        effective_cyber_mode = "off"
+    elif effective_cyber_mode == "standby" and (not cyber_lora_path.exists()) and (not args.dry_run):
+        effective_cyber_mode = "off"
+    elif effective_cyber_mode == "on" and (not cyber_lora_path.exists()):
+        msg = (
+            f"Cybersec LoRA nao encontrado em '{cyber_lora_path}'. "
+            "Baixe com verificacao SHA256 usando: make download-cyber-lora"
+        )
+        if args.dry_run:
+            warnings.append(msg)
+        else:
+            errors.append(msg)
+
     # Resolve porta: perfil/CLI -> se ocupada por outro processo, pega a proxima livre!
     requested_port = args.port if args.port > 0 else int(saved_profile.get("preferred_port", 8080) or 8080)
     effective_port = requested_port
@@ -856,6 +922,8 @@ def main() -> int:
         kv_profile=kv_profile,
         extra_args=extra_list,
         qwen4=qwen4,
+        cyber_mode=effective_cyber_mode,
+        cyber_lora_path=cyber_lora_path if effective_cyber_mode != "off" else None,
     )
 
     print("=" * 76)
