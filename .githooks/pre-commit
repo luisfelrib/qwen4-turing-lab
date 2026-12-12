@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+# 1. Deterministic privacy, forbidden-path, binary-weight, size, and private-denylist gate
+python3 scripts/git_guard.py --staged
+
+# 2. Fast syntax check on staged Python files (NUL-delimited for Unicode/spaced filenames)
+if git diff --cached --name-only -z --diff-filter=ACMR -- '*.py' | grep -qz .; then
+  echo "[pre-commit] Checking Python syntax..."
+  git diff --cached --name-only -z --diff-filter=ACMR -- '*.py' | xargs -0 python3 -m py_compile
+fi

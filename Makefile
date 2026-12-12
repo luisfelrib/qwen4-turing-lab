@@ -19,7 +19,7 @@ NAME ?=
 YES ?= 0
 PROFILE_FILE := results/.hardware_profile.json
 
-.PHONY: help setup install config download download-cyber-lora doctor doctor-json estimate dry server server-big tray tray-install tray-uninstall cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all quality-cyber roofline compare privacy-check clean list-models clean-models
+.PHONY: help setup install install-hooks config download download-cyber-lora doctor doctor-json estimate dry server server-big tray tray-install tray-uninstall cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all quality-cyber roofline compare privacy-check clean list-models clean-models
 
 help:
 	@echo ""
@@ -57,7 +57,8 @@ help:
 	@echo "  make quality-cyber     Teste golden A/B (OFF vs ON) do Cybersec LoRA via /lora-adapters"
 	@echo "  make roofline          Compila e roda o micro-benchmark CUDA/DDR4/NVMe (Fase 2 PoC, so Linux+NVIDIA)"
 	@echo "  make compare           Compara JSONs de benchmark em results/ lado a lado"
-	@echo "  make privacy-check     Garante zero paths pessoais ou segredos antes do git push"
+	@echo "  make install-hooks     Ativa Git hooks (pre-commit/commit-msg/pre-push) de privacidade e sintaxe"
+	@echo "  make privacy-check     Audita HEAD contra paths pessoais, segredos, artefatos e .private-denylist"
 	@echo "  make clean             Remove caches temporarios Python"
 	@echo "  make list-models       Lista os modelos baixados em models/ e o espaco que ocupam"
 	@echo "  make clean-models      Apaga TODOS os modelos de models/ (pede confirmacao; YES=1 pula)"
@@ -236,11 +237,13 @@ roofline:
 		engine/poc/roofline_bench.cu -o engine/poc/roofline_bench && \
 	./engine/poc/roofline_bench
 
+install-hooks:
+	@chmod +x .githooks/pre-commit .githooks/commit-msg .githooks/pre-push scripts/git_guard.py
+	@git config core.hooksPath .githooks
+	@echo "[hooks] Activated .githooks/pre-commit, .githooks/commit-msg, and .githooks/pre-push"
+
 privacy-check:
-	@echo "[INFO] Verificando possiveis paths pessoais ou chaves em arquivos rastreados..."
-	@! grep -rnE '(/home/[a-zA-Z0-9._-]+|/Users/[a-zA-Z0-9._-]+|hf_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY)' \
-		README.md Makefile .env.example docs/ scripts/ eval/ engine/ patches/ --exclude=roofline_bench --exclude-dir=__pycache__
-	@echo "[OK] Nenhum path pessoal ou segredo encontrado!"
+	@$(PYTHON) scripts/git_guard.py --head
 
 clean:
 	@rm -rf scripts/__pycache__

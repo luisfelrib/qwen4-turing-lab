@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+
+# 1. Scan every commit being pushed (catches --no-verify commits and git add -f leaks)
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [[ -z "${local_sha:-}" || "$local_sha" == "$ZERO_SHA" ]] && continue
+  if [[ "$remote_sha" == "$ZERO_SHA" ]]; then
+    RANGE="$local_sha"
+  else
+    RANGE="${remote_sha}..${local_sha}"
+  fi
+  python3 scripts/git_guard.py --commits "$RANGE"
+done
+
+# 2. Full repository Python syntax verification
+python3 -m py_compile scripts/*.py
+echo "[pre-push] All privacy & syntax gates passed."
