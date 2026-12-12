@@ -22,6 +22,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -49,8 +50,26 @@ QWEN4_TOTAL_LAYERS = 40
 
 
 def is_port_free(port: int, host: str = "127.0.0.1") -> bool:
+    # 1) Se algum servico aceita conexao TCP, a porta esta realmente ocupada
+    #    (inclusive servicos abertos com SO_REUSEPORT).
+    probe_host = "127.0.0.1" if host in ("0.0.0.0", "", "::") else host
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as c:
+            c.settimeout(0.2)
+            if c.connect_ex((probe_host, port)) == 0:
+                return False
+    except OSError:
+        pass
+
+    # 2) Testa bind com SO_REUSEADDR + SO_REUSEPORT (mesmas opcoes do cpp-httplib no Linux)
+    #    para nao disparar falso positivo durante os 60s de TIME-WAIT apos restart do llama-server.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
         try:
             s.bind((host, port))
             return True
@@ -766,6 +785,7 @@ def main() -> int:
     parser.add_argument("--engine", choices=["auto", "ik_llama.cpp", "llama.cpp"], default="auto")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=0, help="0 = usa porta do perfil (padrao 8080) ou proxima livre")
+    parser.add_argument("--strict-port", action="store_true", help="Falha se a porta solicitada estiver ocupada em vez de alternar para outra")
     parser.add_argument("--open-browser", action="store_true", help="Abre a interface Web na porta real assim que o servidor subir")
     parser.add_argument("--ctx", type=int, default=0, help="Sobrescreve contexto salvo no perfil")
     parser.add_argument("--ncmoe", type=int, default=-1, help="Sobrescreve camadas MoE na CPU")
@@ -884,14 +904,26 @@ def main() -> int:
         else:
             errors.append(msg)
 
-    # Resolve porta: perfil/CLI -> se ocupada por outro processo, pega a proxima livre!
+    # Resolve porta: perfil/CLI -> se ocupada por outro processo, pega a proxima livre (ou bloqueia com --strict-port)
     requested_port = args.port if args.port > 0 else int(saved_profile.get("preferred_port", 8080) or 8080)
     effective_port = requested_port
     if args.mode == "server" and (not args.dry_run) and (not is_port_free(requested_port, args.host)):
-        effective_port = find_free_port(requested_port + 1, args.host)
-        warnings.append(
-            f"Porta {requested_port} ja esta em uso por outro servico — alternando automaticamente para porta livre {effective_port}."
-        )
+        # Breve tolerancia (ate 3s) caso o servidor anterior ainda esteja liberando a porta no shutdown
+        for _ in range(15):
+            time.sleep(0.2)
+            if is_port_free(requested_port, args.host):
+                break
+    if args.mode == "server" and (not args.dry_run) and (not is_port_free(requested_port, args.host)):
+        if args.strict_port:
+            errors.append(
+                f"Porta {requested_port} esta ocupada por outro servico (--strict-port). "
+                "Encerre o processo nessa porta ou selecione outra porta."
+            )
+        else:
+            effective_port = find_free_port(requested_port + 1, args.host)
+            warnings.append(
+                f"Porta {requested_port} ja esta em uso por outro servico — alternando automaticamente para porta livre {effective_port}."
+            )
 
     saved_cache_mode = str(saved_profile.get("moe_cache_mode", "auto") or "auto")
     if args.moe_cache_mib >= 0:

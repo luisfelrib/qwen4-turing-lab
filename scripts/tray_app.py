@@ -26,6 +26,7 @@ import fcntl
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -80,11 +81,15 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "menu_web": "Open Web UI (127.0.0.1:{port})",
         "menu_quit": "Quit",
         "status_on": "● Online · {ctx} · 127.0.0.1:{port}/v1",
+        "status_busy": "⚡ Processing · {ctx} · 127.0.0.1:{port}/v1",
         "status_ext": "● Online (external) · 127.0.0.1:{port}/v1",
+        "status_ext_busy": "⚡ Processing (external) · 127.0.0.1:{port}/v1",
         "status_starting": "◐ Loading {ctx} on port {port}...",
         "status_off": "○ Offline · {ctx} · Port {port}",
         "tray_on": "● Online — {ctx} | :{port}{vram}",
+        "tray_busy": "⚡ Processing — {ctx} | :{port}{vram}",
         "tray_ext": "● Online (external) — :{port}{vram}",
+        "tray_ext_busy": "⚡ Processing (external) — :{port}{vram}",
         "tray_starting": "◐ Loading {ctx} on port {port}...",
         "tray_off": "○ Offline — {ctx} | :{port}{vram}",
         "ram_fmt": "{used:.1f} / {tot:.1f} GB ({avail:.1f}G free)",
@@ -154,11 +159,15 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "menu_web": "Abrir Web UI (127.0.0.1:{port})",
         "menu_quit": "Sair",
         "status_on": "● Online · {ctx} · 127.0.0.1:{port}/v1",
+        "status_busy": "⚡ Processando · {ctx} · 127.0.0.1:{port}/v1",
         "status_ext": "● Online (externo) · 127.0.0.1:{port}/v1",
+        "status_ext_busy": "⚡ Processando (externo) · 127.0.0.1:{port}/v1",
         "status_starting": "◐ Carregando {ctx} na porta {port}...",
         "status_off": "○ Desligado · {ctx} · Porta {port}",
         "tray_on": "● Ligado — {ctx} | :{port}{vram}",
+        "tray_busy": "⚡ Processando — {ctx} | :{port}{vram}",
         "tray_ext": "● Ligado (externo) — :{port}{vram}",
+        "tray_ext_busy": "⚡ Processando (externo) — :{port}{vram}",
         "tray_starting": "◐ Carregando {ctx} na porta {port}...",
         "tray_off": "○ Desligado — {ctx} | :{port}{vram}",
         "ram_fmt": "{used:.1f} / {tot:.1f} GB ({avail:.1f}G livres)",
@@ -300,13 +309,47 @@ def get_ram_usage_gb() -> Tuple[Optional[float], Optional[float], Optional[float
         return None, None, None
 
 
-def probe_server_health(port: int, timeout_s: float = 0.8) -> bool:
+def is_tcp_port_open(port: int, timeout_s: float = 0.25) -> bool:
+    """Verifica via TCP connect se o servidor segue em LISTEN (instantaneo mesmo durante prefill longo)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout_s)
+            return s.connect_ex(("127.0.0.1", port)) == 0
+    except OSError:
+        return False
+
+
+def probe_server_status(port: int, timeout_s: float = 0.8) -> str:
+    """
+    Consulta GET /health do llama-server.
+    Retorna:
+      - 'idle' : HTTP 200 e slot livre (pronto)
+      - 'busy' : HTTP 200 com slot em processamento (slots_processing > 0 / no slot available)
+      - 'down' : conexao recusada, HTTP != 200 ou timeout (ex.: prefill longo segurando /health)
+    """
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(f"http://127.0.0.1:{port}/health", timeout=timeout_s) as resp:
-            return resp.status == 200
+            if resp.status != 200:
+                return "down"
+            raw = resp.read().decode("utf-8", errors="ignore").strip()
+            if raw:
+                try:
+                    data = json.loads(raw)
+                    if isinstance(data, dict):
+                        proc_slots = int(data.get("slots_processing", 0) or 0)
+                        status_txt = str(data.get("status", "")).lower()
+                        if proc_slots > 0 or status_txt == "no slot available":
+                            return "busy"
+                except Exception:
+                    pass
+            return "idle"
     except Exception:
-        return False
+        return "down"
+
+
+def probe_server_health(port: int, timeout_s: float = 0.8) -> bool:
+    return probe_server_status(port, timeout_s=timeout_s) != "down"
 
 
 def probe_lora_state(port: int, timeout_s: float = 0.8) -> Tuple[Optional[int], bool]:
@@ -420,6 +463,17 @@ def _render_icon_image(state: str, size: int = 64) -> Any:
             "star_inner": (248, 250, 252, 255),
             "dot": (16, 185, 129, 255),    # esmeralda online
         },
+        "busy": {
+            "bg": (12, 26, 46, 255),
+            "ring": (56, 189, 248, 255),        # ciano vivo (pulso ativo)
+            "pin": (192, 132, 252, 255),        # violeta brilhante
+            "arc1": (34, 211, 238, 255),
+            "arc2": (168, 85, 247, 255),
+            "glow": (34, 211, 238, 215),
+            "star_outer": (224, 242, 254, 255),
+            "star_inner": (255, 255, 255, 255),
+            "dot": (56, 189, 248, 255),         # ponto ciano pulsante
+        },
     }
     p = palettes.get(state, palettes["on"])
 
@@ -439,8 +493,8 @@ def _render_icon_image(state: str, size: int = 64) -> Any:
     glow_layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
     gdraw = ImageDraw.Draw(glow_layer)
     gdraw.ellipse((54, 54, S - 54, S - 54), fill=p["glow"])
-    if state == "on":
-        gdraw.ellipse((86, 46, S - 46, S - 86), fill=(34, 211, 238, 115))
+    if state in ("on", "busy"):
+        gdraw.ellipse((86, 46, S - 46, S - 86), fill=(34, 211, 238, 165 if state == "busy" else 115))
     glow_layer = glow_layer.filter(ImageFilter.GaussianBlur(radius=22))
     img = Image.alpha_composite(img, glow_layer)
     draw = ImageDraw.Draw(img)
@@ -469,11 +523,12 @@ def _render_icon_image(state: str, size: int = 64) -> Any:
 
 
 def generate_tray_icons() -> Dict[str, str]:
-    """Gera 3 icones PNG nitidos (off/starting/on) + versao 128px para o menu de apps/painel."""
+    """Gera 4 icones PNG nitidos (off/starting/on/busy) + versao 128px para o menu de apps/painel."""
     fallback = {
         "off": "media-playback-stop",
         "starting": "emblem-synchronizing",
         "on": "emblem-default",
+        "busy": "emblem-synchronizing",
     }
     try:
         import PIL  # noqa: F401
@@ -482,12 +537,12 @@ def generate_tray_icons() -> Dict[str, str]:
 
     ICON_DIR.mkdir(parents=True, exist_ok=True)
     paths: Dict[str, str] = {}
-    for state in ("off", "starting", "on"):
+    for state in ("off", "starting", "on", "busy"):
         out_path = ICON_DIR / f"qwen4-{state}.png"
         _render_icon_image(state, size=64).save(out_path)
         paths[state] = str(out_path)
     # Versao 128x128 nitida para o cabecalho do Painel Glass e icone do Ubuntu Dock
-    for state in ("off", "starting", "on"):
+    for state in ("off", "starting", "on", "busy"):
         hd_path = ICON_DIR / f"qwen4-{state}-hd.png"
         _render_icon_image(state, size=128).save(hd_path)
         paths[f"{state}_hd"] = str(hd_path)
@@ -626,6 +681,9 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
     }
     .title-sub.online {
         color: #6ee7b7;
+    }
+    .title-sub.busy {
+        color: #38bdf8;
     }
     .title-sub.starting {
         color: #fcd34d;
@@ -1141,8 +1199,13 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             self.shell.pack_start(act_row, False, False, 0)
 
         def _set_header_icon(self, state: str) -> None:
-            icon_key = "on_hd" if state in ("on", "external") else f"{state}_hd"
-            path = icons.get(icon_key) or icons.get(state, "")
+            if state in ("busy", "external_busy"):
+                icon_key = "busy_hd"
+            elif state in ("on", "external"):
+                icon_key = "on_hd"
+            else:
+                icon_key = f"{state}_hd"
+            path = icons.get(icon_key) or icons.get("on", "")
             if path and Path(path).exists():
                 try:
                     pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, 38, 38, True)
@@ -1155,7 +1218,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 return False
             if desired and self.ctrl.state == "off":
                 self.ctrl.start_async()
-            elif (not desired) and self.ctrl.state in ("on", "external", "starting"):
+            elif (not desired) and self.ctrl.state in ("on", "busy", "external", "external_busy", "starting"):
                 self.ctrl.stop_async()
             return True
 
@@ -1198,7 +1261,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
         ) -> None:
             self._syncing_switch = True
             try:
-                is_active = state in ("on", "external", "starting")
+                is_active = state in ("on", "busy", "external", "external_busy", "starting")
                 self.switch.set_active(is_active)
                 self.switch.set_state(is_active)
                 sw_ctx = self.switch.get_style_context()
@@ -1213,6 +1276,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             sh_ctx = self.shell.get_style_context()
             sub_ctx = self.lbl_sub.get_style_context()
             sub_ctx.remove_class("online")
+            sub_ctx.remove_class("busy")
             sub_ctx.remove_class("starting")
 
             ctx_k = f"{ctx // 1024}K" if ctx >= 1024 else str(ctx)
@@ -1221,10 +1285,18 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 sh_ctx.add_class("is-on")
                 sub_ctx.add_class("online")
                 self.lbl_sub.set_text(tr["status_on"].format(ctx=ctx_k, port=port) + cyber_tag)
+            elif state == "busy":
+                sh_ctx.add_class("is-on")
+                sub_ctx.add_class("busy")
+                self.lbl_sub.set_text(tr["status_busy"].format(ctx=ctx_k, port=port) + cyber_tag)
             elif state == "external":
                 sh_ctx.add_class("is-on")
                 sub_ctx.add_class("online")
                 self.lbl_sub.set_text(tr["status_ext"].format(ctx=ctx_k, port=port) + cyber_tag)
+            elif state == "external_busy":
+                sh_ctx.add_class("is-on")
+                sub_ctx.add_class("busy")
+                self.lbl_sub.set_text(tr["status_ext_busy"].format(ctx=ctx_k, port=port) + cyber_tag)
             elif state == "starting":
                 sh_ctx.add_class("is-on")
                 sub_ctx.add_class("starting")
@@ -1313,6 +1385,8 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             self.cyber_available: bool = CYBER_LORA_PATH.exists()
             self._syncing_toggle_menu: bool = False
             self._syncing_cyber_menu: bool = False
+            self._pulse_tid: Optional[int] = None
+            self._pulse_phase: bool = False
 
             prof = load_profile()
             self.port: int = int(prof.get("preferred_port", 8080) or 8080)
@@ -1390,13 +1464,38 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             desired = bool(item.get_active())
             if desired and self.state == "off":
                 self.start_async()
-            elif (not desired) and self.state in ("on", "external", "starting"):
+            elif (not desired) and self.state in ("on", "busy", "external", "external_busy", "starting"):
                 self.stop_async()
 
         def _on_menu_cyber_toggled(self, item: Any) -> None:
             if self._syncing_cyber_menu:
                 return
             self.set_cyber_mode_async(bool(item.get_active()))
+
+        def _start_pulse(self) -> None:
+            if self._pulse_tid is None:
+                self._pulse_phase = True
+                self.indicator.set_icon_full(icons["busy"], "Qwen4 processing")
+                self._pulse_tid = GLib.timeout_add(650, self._on_pulse_tick)
+
+        def _stop_pulse(self) -> None:
+            if self._pulse_tid is not None:
+                try:
+                    GLib.source_remove(self._pulse_tid)
+                except Exception:
+                    pass
+                self._pulse_tid = None
+                self._pulse_phase = False
+
+        def _on_pulse_tick(self) -> bool:
+            if self.state not in ("busy", "external_busy"):
+                self._pulse_tid = None
+                self._pulse_phase = False
+                return False
+            self._pulse_phase = not self._pulse_phase
+            key = "busy" if self._pulse_phase else "on"
+            self.indicator.set_icon_full(icons[key], f"Qwen4 {self.state}")
+            return True
 
         def apply_ui(
             self,
@@ -1408,8 +1507,12 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             ram_t: Optional[float],
         ) -> bool:
             self.state = state
-            icon_key = "on" if state in ("on", "external") else state
-            self.indicator.set_icon_full(icons[icon_key], f"Qwen4 {state}")
+            if state in ("busy", "external_busy"):
+                self._start_pulse()
+            else:
+                self._stop_pulse()
+                icon_key = "on" if state in ("on", "external") else state
+                self.indicator.set_icon_full(icons[icon_key], f"Qwen4 {state}")
 
             vram_txt = f" | VRAM {vram_u:.2f}/{vram_t:.1f} GB" if (vram_u is not None and vram_t) else ""
             cyber_tray = " | Cyber ⚠" if (self.cyber_mode and self.cyber_available) else ""
@@ -1420,9 +1523,23 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 toggle_lbl = tr["menu_stop"]
                 toggle_checked = True
                 self.item_web.set_sensitive(True)
+            elif state == "busy":
+                self.item_status.set_label(
+                    tr["tray_busy"].format(ctx=self._ctx_short(), port=self.port, vram=vram_txt) + cyber_tray
+                )
+                toggle_lbl = tr["menu_stop"]
+                toggle_checked = True
+                self.item_web.set_sensitive(True)
             elif state == "external":
                 self.item_status.set_label(
                     tr["tray_ext"].format(ctx=self._ctx_short(), port=self.port, vram=vram_txt) + cyber_tray
+                )
+                toggle_lbl = tr["menu_stop_ext"]
+                toggle_checked = True
+                self.item_web.set_sensitive(True)
+            elif state == "external_busy":
+                self.item_status.set_label(
+                    tr["tray_ext_busy"].format(ctx=self._ctx_short(), port=self.port, vram=vram_txt) + cyber_tray
                 )
                 toggle_lbl = tr["menu_stop_ext"]
                 toggle_checked = True
@@ -1495,21 +1612,28 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 ru, ra, rt = get_ram_usage_gb()
                 self.cyber_available = CYBER_LORA_PATH.exists()
                 proc_alive = self.proc is not None and self.proc.poll() is None
-                healthy = probe_server_health(self.port)
+                health_state = probe_server_status(self.port)
+                tcp_listening = (health_state != "down") or is_tcp_port_open(self.port)
 
-                if proc_alive and healthy:
-                    new_state = "on"
-                elif proc_alive:
-                    new_state = "starting"
-                elif healthy:
-                    new_state = "external"
+                if proc_alive:
+                    if health_state == "idle":
+                        new_state = "on"
+                    elif health_state == "busy" or (self.state in ("on", "busy") and tcp_listening):
+                        new_state = "busy"
+                    else:
+                        new_state = "starting"
                 else:
-                    if self.proc is not None and self.proc.poll() is not None:
-                        self._close_log()
-                        self.proc = None
-                    new_state = "off"
+                    if health_state == "idle":
+                        new_state = "external"
+                    elif health_state == "busy" or (self.state in ("external", "external_busy") and tcp_listening):
+                        new_state = "external_busy"
+                    else:
+                        if self.proc is not None and self.proc.poll() is not None:
+                            self._close_log()
+                            self.proc = None
+                        new_state = "off"
 
-                if healthy:
+                if health_state == "idle":
                     lora_id, lora_active = probe_lora_state(self.port)
                     if lora_id is not None:
                         self.cyber_mode = lora_active
@@ -1554,12 +1678,12 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 self.proc = None
                 self._close_log()
 
-            if probe_server_health(self.port, timeout_s=0.5):
+            if probe_server_health(self.port, timeout_s=0.4) or is_tcp_port_open(self.port):
                 subprocess.run(["pkill", "-x", "llama-server"], stderr=subprocess.DEVNULL)
-                for _ in range(15):
-                    if not probe_server_health(self.port, timeout_s=0.3):
+                for _ in range(25):
+                    if not is_tcp_port_open(self.port):
                         break
-                    time.sleep(0.3)
+                    time.sleep(0.25)
 
         def _start_server_sync(self) -> bool:
             LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -1575,6 +1699,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 str(SCRIPT_DIR / "run_safe.py"),
                 "--port",
                 str(self.port),
+                "--strict-port",
                 "--ctx",
                 str(self.ctx),
                 "--kv-profile",
@@ -1593,12 +1718,13 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 if self.proc is None or self.proc.poll() is not None:
                     return False
                 if probe_server_health(self.port, timeout_s=0.6):
+                    sync_opencode_context(self.ctx, self.port)
                     return True
                 time.sleep(0.5)
             return False
 
         def toggle_server(self) -> None:
-            if self.state in ("on", "external", "starting"):
+            if self.state in ("on", "busy", "external", "external_busy", "starting"):
                 self.stop_async()
             else:
                 self.start_async()
@@ -1653,7 +1779,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
 
             vu, vt = get_vram_usage_gb()
             ru, ra, rt = get_ram_usage_gb()
-            was_running = self.state in ("on", "external")
+            was_running = self.state in ("on", "busy", "external", "external_busy")
             if not was_running:
                 self.apply_ui(self.state, vu, vt, ru, ra, rt)
                 self.notify(tr["notif_saved_title"], tr["notif_saved_body"].format(ctx=self._ctx_short()))
@@ -1712,7 +1838,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                     self.notify(tr["notif_cyber_off_title"], tr["notif_cyber_off_armed"])
                 return
 
-            if self.state not in ("on", "external"):
+            if self.state not in ("on", "busy", "external", "external_busy"):
                 return
 
             # Servidor ligado: tenta hot-toggle instantaneo via POST /lora-adapters
@@ -1742,7 +1868,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                     return
 
                 # Servidor rodando sem o LoRA armado (ex: subiu antes do download ou servidor externo)
-                if self.state == "on" and self.proc is not None:
+                if self.state in ("on", "busy") and self.proc is not None:
                     self.cyber_mode = desired
                     GLib.idle_add(
                         self.apply_ui, "starting", *get_vram_usage_gb(), *get_ram_usage_gb()
@@ -1806,6 +1932,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             )
 
         def on_quit(self, _widget: Any) -> None:
+            self._stop_pulse()
             if self.proc is not None:
                 self._stop_server_sync()
             try:
