@@ -192,6 +192,54 @@ def classify_gpu_temp(temp_c: Optional[int]) -> str:
     return "cool"
 
 
+def check_tray_vram_preflight(gpu: Any, ctx_val: int, lang: str = "en") -> Tuple[bool, str]:
+    """
+    Pre-flight de seguranca no Glass Panel: verifica se o contexto escolhido cabe na VRAM livre
+    atual (considerando apps/jogos paralelos) usando a mesma regra de run_safe.check_vram_fit.
+    Retorna (ok, alert_message).
+    """
+    if gpu is None or not getattr(gpu, "detected", False) or getattr(gpu, "backend", "") != "cuda":
+        return True, ""
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
+    from run_safe import QWEN4_TOTAL_LAYERS, VRAM_BLOCK_MARGIN_GB, check_vram_fit  # noqa: E402
+
+    status, req_gb, _spare_gb, _msg = check_vram_fit(
+        gpu, ctx_val, kv_profile="auto", n_cpu_moe=QWEN4_TOTAL_LAYERS, qwen4=True
+    )
+    if status != "block":
+        return True, ""
+
+    needed = req_gb + VRAM_BLOCK_MARGIN_GB
+    ctx_k = f"{ctx_val // 1024}K" if ctx_val >= 1024 else str(ctx_val)
+    # Descobre qual maior preset cabe na VRAM livre atual para sugerir ao usuario
+    suggested = ""
+    for cand in (262144, 131072, 65536, 32768):
+        if cand >= ctx_val:
+            continue
+        c_status, _, _, _ = check_vram_fit(
+            gpu, cand, kv_profile="auto", n_cpu_moe=QWEN4_TOTAL_LAYERS, qwen4=True
+        )
+        if c_status != "block":
+            suggested = f"{cand // 1024}K"
+            break
+
+    is_pt = str(lang).lower().startswith("pt")
+    if is_pt:
+        hint = f"Feche apps GPU ou mude para {suggested}." if suggested else "Feche apps usando a GPU antes de ligar."
+        return (
+            False,
+            f"{ctx_k} precisa de ~{needed:.1f} GB livres, mas ha apenas {gpu.vram_free_gb:.1f} GB "
+            f"({gpu.vram_used_gb:.1f} GB em uso). {hint}",
+        )
+    hint = f"Close GPU apps or switch to {suggested}." if suggested else "Close GPU apps before starting."
+    return (
+        False,
+        f"{ctx_k} needs ~{needed:.1f} GB free, but only {gpu.vram_free_gb:.1f} GB is available "
+        f"({gpu.vram_used_gb:.1f} GB in use). {hint}",
+    )
+
+
 def build_tray_ctx_presets(gpu: Any, lang: str = "en") -> List[Tuple[int, str, str, str]]:
     """Retorna [(ctx_val, title, subtitle, badge)] dinamicos para a GPU detectada (pure-Python, testavel sem GTK)."""
     tr = STRINGS.get("pt" if str(lang).lower().startswith("pt") else "en", STRINGS["en"])
@@ -277,6 +325,8 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "notif_on_body": "Ready at 127.0.0.1:{port} ({ctx}). Use with OpenCode or browser!",
         "notif_fail_title": "Failed to start Qwen4",
         "notif_fail_body": "Check the log in {log}.",
+        "notif_vram_block_title": "Insufficient VRAM",
+        "notif_saved_vram_warn": "Saved {ctx}, but VRAM is tight now: {reason}",
         "notif_off_title": "Qwen4 Offline",
         "notif_off_body": "VRAM and RAM released.",
         "notif_saved_title": "Mode saved",
@@ -355,6 +405,8 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "notif_on_body": "Pronto em 127.0.0.1:{port} ({ctx}). Ja pode usar no OpenCode ou navegador!",
         "notif_fail_title": "Falha ao ligar Qwen4",
         "notif_fail_body": "Veja o log em {log}.",
+        "notif_vram_block_title": "VRAM insuficiente",
+        "notif_saved_vram_warn": "Modo {ctx} salvo, mas falta VRAM agora: {reason}",
         "notif_off_title": "Qwen4 Desligado",
         "notif_off_body": "VRAM e RAM liberadas.",
         "notif_saved_title": "Modo salvo",
@@ -1643,6 +1695,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             self._pulse_tid: Optional[int] = None
             self._pulse_phase: bool = False
             self._last_gpu_temp: Optional[int] = None
+            self._last_block_reason: str = ""
 
             prof = load_profile()
             self.port: int = int(prof.get("preferred_port", 8080) or 8080)
@@ -1948,6 +2001,19 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                     time.sleep(0.25)
 
         def _start_server_sync(self) -> bool:
+            self._last_block_reason = ""
+            try:
+                if str(SCRIPT_DIR) not in sys.path:
+                    sys.path.insert(0, str(SCRIPT_DIR))
+                from doctor import detect_gpu as _detect_gpu_live  # noqa: E402
+
+                ok_vram, block_msg = check_tray_vram_preflight(_detect_gpu_live(), self.ctx, active_lang)
+                if not ok_vram:
+                    self._last_block_reason = block_msg
+                    return False
+            except Exception:
+                pass
+
             LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
             self._close_log()
             self.log_fp = open(LOG_PATH, "w", encoding="utf-8")
@@ -2014,7 +2080,12 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 else:
                     self._stop_server_sync()
                     GLib.idle_add(self.apply_ui, "off", vu2, vt2, ru2, ra2, rt2)
-                    GLib.idle_add(self.notify, tr["notif_fail_title"], tr["notif_fail_body"].format(log=LOG_PATH.name))
+                    if self._last_block_reason:
+                        reason = self._last_block_reason
+                        GLib.idle_add(self.panel.lbl_sub.set_text, f"⚠ {tr['notif_vram_block_title']} ({self._ctx_short()})")
+                        GLib.idle_add(self.notify, tr["notif_vram_block_title"], reason)
+                    else:
+                        GLib.idle_add(self.notify, tr["notif_fail_title"], tr["notif_fail_body"].format(log=LOG_PATH.name))
 
             threading.Thread(target=worker, daemon=True).start()
 
@@ -2044,7 +2115,25 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             was_running = self.state in ("on", "busy", "external", "external_busy")
             if not was_running:
                 self.apply_ui(self.state, vu, vt, ru, ra, rt)
-                self.notify(tr["notif_saved_title"], tr["notif_saved_body"].format(ctx=self._ctx_short()))
+                vram_warn = ""
+                try:
+                    if str(SCRIPT_DIR) not in sys.path:
+                        sys.path.insert(0, str(SCRIPT_DIR))
+                    from doctor import detect_gpu as _detect_gpu_live  # noqa: E402
+
+                    ok_vram, reason = check_tray_vram_preflight(_detect_gpu_live(), ctx_val, active_lang)
+                    if not ok_vram:
+                        vram_warn = reason
+                except Exception:
+                    pass
+                if vram_warn:
+                    self.panel.lbl_sub.set_text(f"⚠ {tr['notif_vram_block_title']} ({self._ctx_short()})")
+                    self.notify(
+                        tr["notif_vram_block_title"],
+                        tr["notif_saved_vram_warn"].format(ctx=self._ctx_short(), reason=vram_warn),
+                    )
+                else:
+                    self.notify(tr["notif_saved_title"], tr["notif_saved_body"].format(ctx=self._ctx_short()))
                 return
 
             if self.busy:
@@ -2068,11 +2157,16 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 else:
                     self._stop_server_sync()
                     GLib.idle_add(self.apply_ui, "off", vu2, vt2, ru2, ra2, rt2)
-                    GLib.idle_add(
-                        self.notify,
-                        tr["notif_reload_fail_title"],
-                        tr["notif_fail_body"].format(log=LOG_PATH.name),
-                    )
+                    if self._last_block_reason:
+                        reason = self._last_block_reason
+                        GLib.idle_add(self.panel.lbl_sub.set_text, f"⚠ {tr['notif_vram_block_title']} ({self._ctx_short()})")
+                        GLib.idle_add(self.notify, tr["notif_vram_block_title"], reason)
+                    else:
+                        GLib.idle_add(
+                            self.notify,
+                            tr["notif_reload_fail_title"],
+                            tr["notif_fail_body"].format(log=LOG_PATH.name),
+                        )
 
             threading.Thread(target=worker, daemon=True).start()
 

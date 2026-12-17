@@ -117,3 +117,15 @@ Pinning 14 layers statically wastes VRAM on cold experts in layers `0..13` while
 | **`0.92` *(3-rep avg — winner)*** | **`135.28 tok/s`** | **`55.98 tok/s`** | **3/3 reps beat `0.75` (`56.44 / 55.58 / 55.92`)** |
 
 **Key takeaway:** Even on **PCIe 4.0 x16 (~24 GB/s)**, local dual-channel DDR4 (`32.6 GB/s` measured) remains faster than uploading missed experts over PCIe. Keeping **`cpu-share 0.92`** alongside **ClassLRU-first** is the verified optimum on both PCIe 3.0 and PCIe 4.0 desktops. Meanwhile, Ampere's Tensor Cores pushed real **66,117-token long-context prefill** to **`277 tok/s`** (2.3× faster than Turing) with **8/8 short + 6/6 @ 66.1K quality** and **`11,126 MiB`** peak VRAM (`1.14 GiB` free for desktop display).
+
+### D. Speculative Decoding at 256K (`MTP` & `ngram-mod`) — Honest Verdict
+
+`Qwen4-35B-A3B-UD-IQ4_XS` includes a `566.4 MiB` NextN/MTP head. We tested both `--spec-type mtp:n_max=1,p_min=0.0` and `--spec-type ngram-mod:n_max=4` at `256K Q8_0` (`make quality`, 8/8 prompts):
+
+| Configuration (`256K Q8_0`, RTX 3060 12 GB) | ClassLRU | Prefill | Decode avg | Peak VRAM | Quality |
+| :--- | :---: | ---: | ---: | ---: | :---: |
+| **Baseline (no spec, default)** | `4480 MiB` | `151.4 tok/s` | **`49.45 tok/s`** | `10,947 MiB` | **8/8** |
+| `--spec-type mtp:n_max=1,p_min=0.0` *(82.6% accept)* | `3072 MiB` | `142.9 tok/s` | `50.63 tok/s` *(+2.4%)* | `11,437 MiB` | **8/8** |
+| `--spec-type ngram-mod:n_max=4,n_min=2,ngram_size_n=8` | `3584 MiB` | `158.6 tok/s` | `47.89 tok/s` *(-3.2%)* | `10,369 MiB` | **8/8** |
+
+**Verdict:** Even with an impressive **82.6% MTP token acceptance rate**, verifying 2 tokens in parallel on CPU-offloaded MoE reads nearly 2× as many distinct experts from DDR4 and steals `~1.4 GB` of VRAM from ClassLRU (MTP head + MTP KV + recurrent checkpoints) — yielding only **+2.4%** net decode gain while tightening VRAM margin. We keep speculative decoding **OFF by default** and reserve that VRAM for ClassLRU.

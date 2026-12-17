@@ -188,6 +188,8 @@ def inspect_supported_flags(binary: Optional[str]) -> Tuple[Set[str], str]:
 
 
 DISPLAY_HEADROOM_GB = 0.85  # Margem extra para monitor/desktop/compositor nao engasgar
+VRAM_BLOCK_MARGIN_GB = 0.35  # Abaixo disso: bloqueia boot para evitar CUDA OOM / travar desktop
+VRAM_WARN_MARGIN_GB = 0.70  # Entre 0.35 e 0.70 GB: avisa folga apertada (ainda roda sem ClassLRU)
 DEFAULT_RAM_HEADROOM_GB = 6.0  # Folga obrigatoria de RAM pro SO/tmux/browser
 MOE_CACHE_CPU_SHARE = "0.92"  # Fallback PCIe 3.0 (12 GB/s): mantem 92% dos misses na DDR4
 MOE_CACHE_CPU_SHARE_PCIE4 = "0.92"  # Calibrado na RTX 3060 PCIe 4.0 (55.98 vs 55.22 tok/s em 0.75; DDR4 32.6 GB/s > PCIe 4.0 ~24 GB/s)
@@ -553,6 +555,52 @@ def compute_safe_budget(
     }
 
 
+def check_vram_fit(
+    gpu: GPUInfo,
+    ctx_size: int,
+    kv_profile: str = "auto",
+    n_cpu_moe: int = QWEN4_TOTAL_LAYERS,
+    backbone_gb: float = 21.5,
+    qwen4: bool = True,
+) -> Tuple[str, float, float, str]:
+    """
+    Verifica se o contexto + KV + camadas estaticas cabem na VRAM livre atual (com apps paralelos).
+    Retorna (status, required_gb, spare_gb, message):
+      - 'ok'    : spare_gb >= VRAM_WARN_MARGIN_GB (0.70 GB)
+      - 'warn'  : VRAM_BLOCK_MARGIN_GB <= spare_gb < VRAM_WARN_MARGIN_GB
+      - 'block' : spare_gb < VRAM_BLOCK_MARGIN_GB (risco real de CUDA OOM / travar desktop)
+    """
+    if (not qwen4) or (not gpu.detected) or gpu.backend != "cuda":
+        return "ok", 0.0, gpu.vram_free_gb, ""
+    base_model_gb = 2.70 if ctx_size >= 131072 else 2.60
+    est_kv = estimate_kv_cache_gb(ctx_size, gpu.vram_gb, kv_profile=kv_profile, backend=gpu.backend)
+    static_moe_gb = estimate_static_moe_gb(n_cpu_moe, backbone_gb)
+    required_gb = round(base_model_gb + static_moe_gb + est_kv, 2)
+    spare_gb = round(gpu.vram_free_gb - required_gb, 2)
+    extra_static = f" + {static_moe_gb:.2f} GB experts fixos" if static_moe_gb > 0 else ""
+
+    if spare_gb < VRAM_BLOCK_MARGIN_GB:
+        needed_total = round(required_gb + VRAM_BLOCK_MARGIN_GB, 2)
+        msg = (
+            f"VRAM livre insuficiente para {ctx_size:,} com KV '{kv_profile}': "
+            f"{gpu.vram_free_gb:.2f} GB livres (outros apps usando {gpu.vram_used_gb:.2f} GB), "
+            f"mas precisa de ~{needed_total:.2f} GB (~{required_gb:.2f} GB modelo+KV{extra_static} + "
+            f"{VRAM_BLOCK_MARGIN_GB:.2f} GB folga display). "
+            "Feche apps GPU paralelos, reduza --ctx, use --kv-profile iq4_nl ou passe --allow-unsafe."
+        )
+        return "block", required_gb, spare_gb, msg
+
+    if spare_gb < VRAM_WARN_MARGIN_GB:
+        msg = (
+            f"Contexto ({ctx_size:,}) com KV '{kv_profile}' (~{est_kv:.2f} GB{extra_static}) deixa apenas "
+            f"~{max(0.0, spare_gb):.2f} GB livres na VRAM para monitor/browser. "
+            "Use --kv-profile iq4_nl (ou auto), aumente --ncmoe ou reduza --ctx."
+        )
+        return "warn", required_gb, spare_gb, msg
+
+    return "ok", required_gb, spare_gb, ""
+
+
 def check_guardrails(
     gpu: GPUInfo,
     mem: MemoryInfo,
@@ -605,16 +653,21 @@ def check_guardrails(
         )
 
     if qwen4 and gpu.backend == "cuda":
-        est_kv = estimate_kv_cache_gb(ctx_size, gpu.vram_gb, kv_profile=kv_profile, backend=gpu.backend)
-        static_moe_gb = estimate_static_moe_gb(n_cpu_moe, backbone_gb)
-        est_left = gpu.vram_free_gb - (2.60 + static_moe_gb + est_kv)
-        if est_left < 0.60:
-            extra_static = f" + {static_moe_gb:.2f} GB experts fixos" if static_moe_gb > 0 else ""
-            warnings.append(
-                f"Contexto ({ctx_size:,}) com KV '{kv_profile}' (~{est_kv:.2f} GB{extra_static}) deixa apenas "
-                f"~{max(0.0, est_left):.2f} GB livres na VRAM para monitor/browser. "
-                "Use --kv-profile iq4_nl (ou auto), aumente --ncmoe ou reduza --ctx."
-            )
+        fit_status, _req_gb, _spare_gb, fit_msg = check_vram_fit(
+            gpu,
+            ctx_size,
+            kv_profile=kv_profile,
+            n_cpu_moe=n_cpu_moe,
+            backbone_gb=backbone_gb,
+            qwen4=qwen4,
+        )
+        if fit_status == "block":
+            if allow_unsafe:
+                warnings.append(fit_msg)
+            else:
+                errors.append(fit_msg)
+        elif fit_status == "warn":
+            warnings.append(fit_msg)
 
     # 4. Verifica tamanho do arquivo de modelo vs RAM disponivel (quando arquivo existe)
     if model_path.exists() and gpu.unified_memory:

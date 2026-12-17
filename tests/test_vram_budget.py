@@ -259,6 +259,7 @@ class TestVramBudgetSlice1(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_safe.resolve_moe_cache_cpu_share(gpu_unknown_pcie, "abc")
 
+        # 1M context on 12 GB exceeds free VRAM -> hard block unless --allow-unsafe
         gpu_12gb = _make_gpu(vram_gb=12.0, vram_free_gb=11.2, pcie_gen=4)
         warnings, errors = run_safe.check_guardrails(
             gpu_12gb,
@@ -273,8 +274,51 @@ class TestVramBudgetSlice1(unittest.TestCase):
             n_cpu_moe=40,
             backbone_gb=21.5,
         )
-        self.assertEqual(errors, [])
-        self.assertTrue(any("livres na VRAM" in w for w in warnings), f"Expected VRAM headroom warning, got: {warnings}")
+        self.assertTrue(any("VRAM livre insuficiente" in e for e in errors), f"Expected VRAM block error, got: {errors}")
+
+        # With --allow-unsafe, block downgrades to warning
+        warnings_u, errors_u = run_safe.check_guardrails(
+            gpu_12gb,
+            _make_mem(),
+            _make_storage(),
+            Path("models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"),
+            ctx_size=1048576,
+            kv_profile="auto",
+            extra_args=[],
+            allow_unsafe=True,
+            qwen4=True,
+            n_cpu_moe=40,
+            backbone_gb=21.5,
+        )
+        self.assertEqual(errors_u, [])
+        self.assertTrue(any("VRAM livre insuficiente" in w for w in warnings_u))
+
+    def test_vram_preflight_blocks_parallel_app_usage(self) -> None:
+        # RTX 3060 12 GB with another app/game consuming 6.5 GB -> only 5.5 GB free
+        gpu_busy = _make_gpu(name="NVIDIA GeForce RTX 3060", vram_gb=12.0, vram_free_gb=5.5, pcie_gen=4)
+        # 256K Q8_0 requires 2.70 + 3.14 = 5.84 GB -> BLOCK
+        st, req, spare, _msg = run_safe.check_vram_fit(gpu_busy, 262144, kv_profile="auto")
+        self.assertEqual(st, "block")
+        self.assertEqual(req, 5.84)
+        self.assertLess(spare, 0.35)
+
+        # 128K Q8_0 requires 2.70 + 1.60 = 4.30 GB -> 1.20 GB spare -> OK
+        st_128, _, _, _ = run_safe.check_vram_fit(gpu_busy, 131072, kv_profile="auto")
+        self.assertEqual(st_128, "ok")
+
+        # Tray preflight blocks 256K and suggests 128K
+        ok_tray, reason_pt = tray_app.check_tray_vram_preflight(gpu_busy, 262144, lang="pt")
+        self.assertFalse(ok_tray)
+        self.assertIn("256K", reason_pt)
+        self.assertIn("128K", reason_pt)
+
+        ok_tray_128, _ = tray_app.check_tray_vram_preflight(gpu_busy, 131072, lang="pt")
+        self.assertTrue(ok_tray_128)
+
+        # Tight margin (0.50 GB spare) -> warn, not block
+        gpu_tight = _make_gpu(name="NVIDIA GeForce RTX 3060", vram_gb=12.0, vram_free_gb=6.34, pcie_gen=4)
+        st_tight, _, _, _ = run_safe.check_vram_fit(gpu_tight, 262144, kv_profile="auto")
+        self.assertEqual(st_tight, "warn")
 
 
 class TestSlice2ArchAndUi(unittest.TestCase):
