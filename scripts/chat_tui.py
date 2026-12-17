@@ -446,7 +446,12 @@ def interactive_config_menu(
 
     _ram_total, _ = pu.memory_gb()
     ctx_opts, ctx_idx = build_ctx_options(
-        effective_vram_free, gpu.detected, current_ctx=current_ctx, backend=gpu.backend, ram_total_gb=_ram_total
+        effective_vram_free,
+        gpu.detected,
+        current_ctx=current_ctx,
+        backend=gpu.backend,
+        ram_total_gb=_ram_total,
+        vram_total_gb=gpu.vram_gb,
     )
 
     ram_raw = [
@@ -477,8 +482,11 @@ def interactive_config_menu(
             port_idx = idx
         port_opts.append((val, f"{desc}{tag}"))
 
+    from run_safe import resolve_moe_cache_cpu_share  # noqa: E402
+
+    eff_cs = resolve_moe_cache_cpu_share(gpu)
     cache_opts = [
-        ("auto", f"AUTO — ClassLRU (cs=0.92) usando VRAM livre apos ctx+monitor{f' [{C_YELLOW}Atual{C_RESET}]' if cur_cache == 'auto' else ''} [{C_GREEN}Rec.{C_RESET}]"),
+        ("auto", f"AUTO — ClassLRU (cs={eff_cs}) usando VRAM livre apos ctx+monitor{f' [{C_YELLOW}Atual{C_RESET}]' if cur_cache == 'auto' else ''} [{C_GREEN}Rec.{C_RESET}]"),
         ("off", f"OFF  — desativa cache MoE na VRAM (maxima folga pro monitor){f' [{C_YELLOW}Atual{C_RESET}]' if cur_cache == 'off' else ''}"),
     ]
     cache_idx = 1 if cur_cache == "off" else 0
@@ -498,7 +506,7 @@ def interactive_config_menu(
             "label": "MoE Cache",
             "options": cache_opts,
             "selected": cache_idx,
-            "hint": "Descoberta Roofline: ClassLRU + cpu-share 0.92 mantem experts quentes na GDDR6.",
+            "hint": f"Descoberta Roofline: ClassLRU + cpu-share {eff_cs} mantem experts quentes na GDDR6.",
         },
         {
             "id": "ram",
@@ -603,7 +611,11 @@ def main() -> int:
             print(f"\n{C_BOLD}{C_CYAN}[Primeira execucao]{C_RESET} Escolha seu contexto padrao (pode mudar depois com /config):")
             _ram_total, _ = pu.memory_gb()
             ctx_opts, rec_idx = build_ctx_options(
-                gpu.vram_free_gb, gpu.detected, backend=gpu.backend, ram_total_gb=_ram_total
+                gpu.vram_free_gb,
+                gpu.detected,
+                backend=gpu.backend,
+                ram_total_gb=_ram_total,
+                vram_total_gb=gpu.vram_gb,
             )
             effective_ctx = int(ask_choice("Contexto padrao", ctx_opts, default_idx=rec_idx))
             save_profile_fields({"recommended_ctx": effective_ctx, "configured_by_user": True})

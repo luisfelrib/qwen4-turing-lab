@@ -119,6 +119,8 @@ class GPUInfo:
     supports_dp4a: bool
     backend: str = "none"  # cuda | metal | none
     unified_memory: bool = False  # Apple Silicon: VRAM e RAM sao o mesmo pool
+    pcie_gen: int = 0
+    pcie_width: int = 0
 
 
 @dataclass
@@ -218,6 +220,32 @@ def detect_gpu() -> GPUInfo:
     except ValueError:
         dp4a = False
 
+    pcie_gen = 0
+    pcie_width = 0
+    # Usa link.gen.max / link.width.max (link negociado GPU<->slot) porque em idle (P8)
+    # pcie.link.gen.current cai para Gen 1/2 por economia de energia (ASPM).
+    pcie_out = run_cmd(
+        [
+            "nvidia-smi",
+            "--query-gpu=pcie.link.gen.max,pcie.link.width.max",
+            "--format=csv,noheader,nounits",
+        ]
+    )
+    if not pcie_out:
+        pcie_out = run_cmd(
+            [
+                "nvidia-smi",
+                "--query-gpu=pcie.link.gen.current,pcie.link.width.current",
+                "--format=csv,noheader,nounits",
+            ]
+        )
+    if pcie_out:
+        pcie_parts = [p.strip() for p in pcie_out.splitlines()[0].split(",")]
+        if len(pcie_parts) >= 1 and pcie_parts[0].isdigit():
+            pcie_gen = int(pcie_parts[0])
+        if len(pcie_parts) >= 2 and pcie_parts[1].isdigit():
+            pcie_width = int(pcie_parts[1])
+
     return GPUInfo(
         detected=True,
         name=name,
@@ -231,6 +259,8 @@ def detect_gpu() -> GPUInfo:
         supports_dp4a=dp4a,
         backend="cuda",
         unified_memory=False,
+        pcie_gen=pcie_gen,
+        pcie_width=pcie_width,
     )
 
 
@@ -593,7 +623,8 @@ def print_doctor(gpu: GPUInfo, cpu: CPUInfo, mem: MemoryInfo, storage: StorageIn
     elif gpu.detected:
         tc_str = "SIM" if gpu.has_tensor_cores else "NAO (prefill mais modesto; decode usa banda GDDR)"
         dp4a_str = "SIM (INT8 rapido)" if gpu.supports_dp4a else "NAO"
-        print(f"  GPU        : {gpu.name}")
+        pcie_str = f" | PCIe Gen {gpu.pcie_gen} x{gpu.pcie_width}" if gpu.pcie_gen > 0 else ""
+        print(f"  GPU        : {gpu.name}{pcie_str}")
         print(
             f"  VRAM / CC  : {gpu.vram_gb:.2f} GB total | {gpu.vram_free_gb:.2f} GB livres "
             f"({gpu.vram_used_gb:.2f} GB desktop/apps) | SM {gpu.compute_cap} | Driver {gpu.driver_version}"
@@ -640,6 +671,12 @@ def print_doctor(gpu: GPUInfo, cpu: CPUInfo, mem: MemoryInfo, storage: StorageIn
         if not gpu.has_tensor_cores:
             print("  * Nota Turing/GTX (sem Tensor Cores): foque em kernels __dp4a / half2")
             print("    e cache LRU de experts quentes na VRAM de 336 GB/s na Fase 2.")
+    elif gpu.detected and 8.0 < gpu.vram_gb < 20.0:
+        pcie_note = f", PCIe Gen {gpu.pcie_gen} x{gpu.pcie_width}" if gpu.pcie_gen > 0 else ""
+        print(f"  * Perfil detectado: MID-VRAM ({gpu.vram_gb:.0f} GB{pcie_note}) + RAM {mem.ram_total_gb:.0f} GB.")
+        print("  * Atencao + shared + KV F16 (<=64K) ou Q8_0 (128K/256K) cabem na VRAM com")
+        print("    folga generosa para ClassLRU dinamico (~4–7 GB em 12 GB), acelerando todas as 40 camadas.")
+        print("  * Engram (11.5 GB) segue no NVMe via -dple sem pressionar VRAM nem RAM.")
     elif gpu.detected and gpu.vram_gb >= 20.0:
         print("  * Perfil detectado: HIGH-VRAM. O backbone UD-IQ4_XS cabe quase inteiro na GPU!")
     elif not gpu.detected:
@@ -726,6 +763,9 @@ def build_profile_summary(
         "recommended_ctx": rec_ctx,
         "gpu_name": gpu.name,
         "vram_gb": gpu.vram_gb,
+        "pcie_gen": gpu.pcie_gen,
+        "pcie_width": gpu.pcie_width,
+        "has_tensor_cores": gpu.has_tensor_cores,
         "ram_total_gb": mem.ram_total_gb,
         "disk_free_gb": storage.free_gb,
         "storage_class": storage.storage_class,
@@ -746,10 +786,46 @@ def default_metal_ctx(ram_total_gb: float) -> int:
     return 8192
 
 
-def save_hardware_profile(profile: dict, path: Path = Path("results/.hardware_profile.json")) -> None:
+USER_PREF_KEYS = (
+    "preferred_port",
+    "ram_headroom_gb",
+    "configured_by_user",
+    "moe_cache_mode",
+    "kv_profile",
+    "recommended_quant",
+    "recommended_ctx",
+)
+
+
+def save_hardware_profile(
+    profile: dict,
+    path: Path = Path("results/.hardware_profile.json"),
+    preserve_user_prefs: bool = True,
+    ctx_override: int = 0,
+) -> None:
     try:
+        merged = dict(profile)
+        if preserve_user_prefs and path.exists():
+            try:
+                existing = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                existing = {}
+            if isinstance(existing, dict) and existing.get("configured_by_user"):
+                if merged.get("configured_by_user"):
+                    # Wizard/UI salvando novas preferencias explicitas: mantem chaves nao sobrescritas
+                    for k in ("preferred_port", "moe_cache_mode", "kv_profile"):
+                        if k in existing and k not in merged:
+                            merged[k] = existing[k]
+                else:
+                    # doctor.py atualizando hardware vivo: preserva preferencias do usuario
+                    for k in USER_PREF_KEYS:
+                        if k not in existing:
+                            continue
+                        if k == "recommended_ctx" and ctx_override > 0:
+                            continue
+                        merged[k] = existing[k]
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(profile, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        path.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     except OSError:
         pass
 
@@ -771,7 +847,7 @@ def main() -> int:
     profile_summary = build_profile_summary(gpu, mem, storage, tools, estimates, ctx_override=args.ctx)
 
     if not args.no_save and args.mode == "doctor":
-        save_hardware_profile(profile_summary)
+        save_hardware_profile(profile_summary, ctx_override=args.ctx)
 
     if args.json:
         payload = {

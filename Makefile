@@ -14,12 +14,18 @@ QUALITY_MODE ?= short
 LONG_TOKENS ?= 16384
 NGL ?= 99
 NCMOE ?= 40
+MOE_CACHE ?= -1
+CPU_SHARE ?= auto
+TG ?= 128
+REPS ?= 1
+SPEC_TYPE ?=
+EXTRA_ARGS ?=
 FORCE ?= 0
 NAME ?=
 YES ?= 0
 PROFILE_FILE := results/.hardware_profile.json
 
-.PHONY: help setup install install-hooks config download download-cyber-lora doctor doctor-json estimate dry server server-big tray tray-install tray-uninstall cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all quality-cyber roofline compare privacy-check clean list-models clean-models
+.PHONY: help setup install rebuild install-hooks config download download-cyber-lora doctor doctor-json estimate dry server server-big tray tray-install tray-uninstall cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all quality-cyber roofline compare privacy-check clean list-models clean-models
 
 help:
 	@echo ""
@@ -28,6 +34,7 @@ help:
 	@echo "  [1. Primeiros Passos — Wizard TUI interativo]"
 	@echo "  make setup             Wizard passo a passo: diagnostico, quant, CTX, build e download"
 	@echo "  make install           Alias de make setup"
+	@echo "  make rebuild           Recompila o engine para a GPU atual (ex.: troca SM 75 -> SM 86) sem apagar modelos"
 	@echo "  make config            Altera contexto padrao (32k/64k/128k/256k), quant e folga de RAM"
 	@echo ""
 	@echo "  [2. Uso Diario — 1 comando so, usa o perfil salvo (altere na hora com /config)]"
@@ -72,6 +79,9 @@ install: setup
 
 setup:
 	@$(PYTHON) scripts/setup_wizard.py
+
+rebuild:
+	@$(PYTHON) scripts/setup_wizard.py --rebuild-only
 
 config:
 	@$(PYTHON) scripts/setup_wizard.py --config-only
@@ -193,7 +203,15 @@ bench-baseline:
 		--model "$$M" \
 		--label "$(LABEL)" \
 		--ngl "$(NGL)" \
-		--ncmoe "$(NCMOE)"
+		--ncmoe "$(NCMOE)" \
+		--ctx "$$( [ "$(CTX)" -gt 0 ] 2>/dev/null && echo "$(CTX)" || echo 4096 )" \
+		--tg "$(TG)" \
+		--reps "$(REPS)" \
+		--moe-cache-mib "$(MOE_CACHE)" \
+		--moe-cache-cpu-share "$(CPU_SHARE)" \
+		--kv-profile "$(KV_PROFILE)" \
+		--spec-type "$(SPEC_TYPE)" \
+		--extra-args "$(EXTRA_ARGS)"
 
 quality: quality-check
 

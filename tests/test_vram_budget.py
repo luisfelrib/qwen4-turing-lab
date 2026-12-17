@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""Pure-stdlib unit tests for multi-GPU VRAM budgeting, PCIe cpu-share, and profile merge."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import compare_runs  # noqa: E402
+import doctor  # noqa: E402
+import run_safe  # noqa: E402
+import setup_wizard  # noqa: E402
+import tray_app  # noqa: E402
+
+
+def _make_gpu(
+    *,
+    name: str = "NVIDIA GeForce RTX 3060",
+    vram_gb: float = 12.0,
+    vram_free_gb: float = 11.2,
+    compute_cap: str = "8.6",
+    has_tensor_cores: bool = True,
+    est_bandwidth_gbs: float = 360.0,
+    backend: str = "cuda",
+    unified_memory: bool = False,
+    pcie_gen: int = 4,
+    pcie_width: int = 16,
+) -> doctor.GPUInfo:
+    return doctor.GPUInfo(
+        detected=True,
+        name=name,
+        vram_gb=vram_gb,
+        vram_used_gb=round(max(0.0, vram_gb - vram_free_gb), 2),
+        vram_free_gb=vram_free_gb,
+        compute_cap=compute_cap,
+        driver_version="580.196.07",
+        has_tensor_cores=has_tensor_cores,
+        est_bandwidth_gbs=est_bandwidth_gbs,
+        supports_dp4a=(backend == "cuda"),
+        backend=backend,
+        unified_memory=unified_memory,
+        pcie_gen=pcie_gen,
+        pcie_width=pcie_width,
+    )
+
+
+def _make_cpu() -> doctor.CPUInfo:
+    return doctor.CPUInfo(
+        model="AMD Ryzen 5 5600X 6-Core Processor",
+        physical_cores=6,
+        logical_threads=12,
+        avx2=True,
+        avx512=False,
+        fma=True,
+        f16c=True,
+    )
+
+
+def _make_mem(total: float = 31.2, avail: float = 28.0) -> doctor.MemoryInfo:
+    return doctor.MemoryInfo(ram_total_gb=total, ram_available_gb=avail, est_ram_bandwidth_gbs=36.0)
+
+
+def _make_storage() -> doctor.StorageInfo:
+    return doctor.StorageInfo(free_gb=200.0, total_gb=450.0, has_nvme=True, has_ssd=True, storage_class="NVMe")
+
+
+class TestVramBudgetSlice1(unittest.TestCase):
+    def test_6gb_turing_128k(self) -> None:
+        gpu = _make_gpu(
+            name="NVIDIA GeForce GTX 1660 SUPER",
+            vram_gb=6.0,
+            vram_free_gb=5.4,
+            compute_cap="7.5",
+            has_tensor_cores=False,
+            est_bandwidth_gbs=336.0,
+            pcie_gen=3,
+        )
+        ctk, ctv, ictk, _ = run_safe.resolve_kv_types(131072, gpu.vram_gb, kv_profile="auto")
+        self.assertEqual((ctk, ctv, ictk), ("iq4_nl", "iq4_nl", "q8_0"))
+        self.assertEqual(run_safe.estimate_kv_cache_gb(131072, gpu.vram_gb, kv_profile="auto"), 0.97)
+        self.assertEqual(run_safe.compute_auto_moe_cache_mib(gpu, 131072, 40, False, kv_profile="auto"), 640)
+        self.assertEqual(run_safe.resolve_moe_cache_cpu_share(gpu), "0.92")
+
+    def test_6gb_turing_256k(self) -> None:
+        gpu = _make_gpu(
+            name="NVIDIA GeForce GTX 1660 SUPER",
+            vram_gb=6.0,
+            vram_free_gb=5.4,
+            compute_cap="7.5",
+            has_tensor_cores=False,
+            est_bandwidth_gbs=336.0,
+            pcie_gen=3,
+        )
+        self.assertEqual(run_safe.estimate_kv_cache_gb(262144, gpu.vram_gb, kv_profile="auto"), 1.89)
+        self.assertEqual(run_safe.compute_auto_moe_cache_mib(gpu, 262144, 40, False, kv_profile="auto"), 0)
+
+    def test_12gb_ampere_32k_f16(self) -> None:
+        gpu = _make_gpu(vram_gb=12.0, vram_free_gb=11.2, pcie_gen=4)
+        budget = run_safe.compute_safe_budget(gpu, _make_mem(), safe_vram=False, prefer_classlru=True)
+        self.assertEqual(budget["n_cpu_moe"], 40)
+        ctk, ctv, ictk, _ = run_safe.resolve_kv_types(32768, gpu.vram_gb, kv_profile="auto")
+        self.assertEqual((ctk, ctv, ictk), (None, None, None))
+        self.assertEqual(run_safe.estimate_kv_cache_gb(32768, gpu.vram_gb, kv_profile="auto"), 0.83)
+        self.assertEqual(run_safe.compute_auto_moe_cache_mib(gpu, 32768, 40, False, kv_profile="auto"), 6912)
+        self.assertEqual(run_safe.resolve_moe_cache_cpu_share(gpu), "0.92")
+
+    def test_12gb_ampere_128k_q8(self) -> None:
+        gpu = _make_gpu(vram_gb=12.0, vram_free_gb=11.2, pcie_gen=4)
+        budget = run_safe.compute_safe_budget(gpu, _make_mem(), safe_vram=False, prefer_classlru=True)
+        self.assertEqual(budget["n_cpu_moe"], 40)
+        ctk, ctv, ictk, _ = run_safe.resolve_kv_types(131072, gpu.vram_gb, kv_profile="auto")
+        self.assertEqual((ctk, ctv, ictk), ("q8_0", "q8_0", "q8_0"))
+        self.assertEqual(run_safe.estimate_kv_cache_gb(131072, gpu.vram_gb, kv_profile="auto"), 1.60)
+        self.assertEqual(run_safe.compute_auto_moe_cache_mib(gpu, 131072, 40, False, kv_profile="auto"), 6016)
+
+    def test_12gb_static_override_no_oom(self) -> None:
+        gpu = _make_gpu(vram_gb=12.0, vram_free_gb=11.2, pcie_gen=4)
+        static_gb = run_safe.estimate_static_moe_gb(26, backbone_gb=21.5)
+        self.assertEqual(static_gb, 6.53)
+        cache_mib = run_safe.compute_auto_moe_cache_mib(
+            gpu, 131072, 26, False, kv_profile="auto", backbone_gb=21.5
+        )
+        self.assertEqual(cache_mib, 0)
+
+    def test_12gb_ampere_256k_q8(self) -> None:
+        gpu = _make_gpu(vram_gb=12.0, vram_free_gb=11.2, pcie_gen=4)
+        ctk, ctv, ictk, _ = run_safe.resolve_kv_types(262144, gpu.vram_gb, kv_profile="auto")
+        self.assertEqual((ctk, ctv, ictk), ("q8_0", "q8_0", "q8_0"))
+        self.assertEqual(run_safe.estimate_kv_cache_gb(262144, gpu.vram_gb, kv_profile="auto"), 3.14)
+        self.assertEqual(run_safe.compute_auto_moe_cache_mib(gpu, 262144, 40, False, kv_profile="auto"), 4352)
+
+    def test_24gb_full_vram(self) -> None:
+        gpu = _make_gpu(name="NVIDIA GeForce RTX 4090", vram_gb=24.0, vram_free_gb=23.0, compute_cap="8.9")
+        budget = run_safe.compute_safe_budget(gpu, _make_mem(), safe_vram=False, prefer_classlru=True)
+        self.assertEqual(budget["n_cpu_moe"], 0)
+        self.assertEqual(run_safe.compute_auto_moe_cache_mib(gpu, 32768, 0, False, kv_profile="auto"), 0)
+
+    def test_generic_gguf_isolated(self) -> None:
+        gpu = _make_gpu(vram_gb=12.0, vram_free_gb=11.2, pcie_gen=4)
+        model = Path("models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf")
+        self.assertFalse(run_safe.is_qwen4_model(model))
+        budget = run_safe.compute_safe_budget(gpu, _make_mem(), safe_vram=False, backbone_gb=5.5, ctx_hint=0, qwen4=False)
+        self.assertEqual(budget["ngl"], 99)
+        self.assertEqual(budget["n_cpu_moe"], 0)
+        cmd, _ = run_safe.build_command(
+            binary_display="third_party/ik_llama.cpp/build/bin/llama-server",
+            supported_flags=set(),
+            engine_kind="ik_llama.cpp",
+            model_path=model,
+            mode="server",
+            host="127.0.0.1",
+            port=8080,
+            gpu=gpu,
+            cpu=_make_cpu(),
+            ngl=int(budget["ngl"]),
+            n_cpu_moe=int(budget["n_cpu_moe"]),
+            ctx_size=int(budget["ctx_size"]),
+            threads=6,
+            moe_cache_mib=0,
+            kv_profile="auto",
+            extra_args=[],
+            qwen4=False,
+        )
+        for forbidden in ("-dple", "-dexp", "-ictk", "--n-cpu-moe", "--moe-cache-mib"):
+            self.assertNotIn(forbidden, cmd)
+
+    def test_metal_unchanged(self) -> None:
+        gpu = _make_gpu(
+            name="Apple M3 Max GPU (Metal, memoria unificada)",
+            vram_gb=21.4,
+            vram_free_gb=21.4,
+            compute_cap="metal",
+            has_tensor_cores=False,
+            est_bandwidth_gbs=400.0,
+            backend="metal",
+            unified_memory=True,
+            pcie_gen=0,
+            pcie_width=0,
+        )
+        model = Path("models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
+        budget = run_safe.compute_safe_budget(gpu, _make_mem(total=32.0, avail=26.0), safe_vram=False, qwen4=True, ctx_hint=32768)
+        self.assertEqual(run_safe.compute_auto_moe_cache_mib(gpu, 32768, int(budget["n_cpu_moe"]), False), 0)
+        cmd, _ = run_safe.build_command(
+            binary_display="third_party/llama.cpp/build/bin/llama-server",
+            supported_flags=set(),
+            engine_kind="llama.cpp",
+            model_path=model,
+            mode="server",
+            host="127.0.0.1",
+            port=8080,
+            gpu=gpu,
+            cpu=_make_cpu(),
+            ngl=int(budget["ngl"]),
+            n_cpu_moe=int(budget["n_cpu_moe"]),
+            ctx_size=32768,
+            threads=8,
+            moe_cache_mib=0,
+            kv_profile="auto",
+            extra_args=[],
+            qwen4=True,
+        )
+        self.assertNotIn("-ictk", cmd)
+        self.assertIn("--load-mode", cmd)
+        self.assertIn("mmap", cmd)
+
+    def test_profile_merge_preserves_user_prefs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".hardware_profile.json"
+            old_profile = {
+                "schema_version": 1,
+                "gpu_name": "NVIDIA GeForce GTX 1660 SUPER",
+                "vram_gb": 6.0,
+                "recommended_cuda_arch": "75",
+                "recommended_quant": "UD-IQ4_XS",
+                "recommended_ctx": 262144,
+                "ram_headroom_gb": 6.0,
+                "configured_by_user": True,
+                "preferred_port": 1708,
+                "moe_cache_mode": "auto",
+                "kv_profile": "auto",
+            }
+            path.write_text(json.dumps(old_profile), encoding="utf-8")
+
+            new_hw = {
+                "schema_version": 2,
+                "gpu_name": "NVIDIA GeForce RTX 3060",
+                "vram_gb": 12.0,
+                "recommended_cuda_arch": "86",
+                "pcie_gen": 4,
+                "pcie_width": 16,
+                "has_tensor_cores": True,
+                "recommended_quant": "UD-IQ4_XS",
+                "recommended_ctx": 131072,
+            }
+            doctor.save_hardware_profile(new_hw, path)
+            merged = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(merged["preferred_port"], 1708)
+            self.assertTrue(merged["configured_by_user"])
+            self.assertEqual(merged["recommended_ctx"], 262144)
+            self.assertEqual(merged["gpu_name"], "NVIDIA GeForce RTX 3060")
+            self.assertEqual(merged["vram_gb"], 12.0)
+            self.assertEqual(merged["recommended_cuda_arch"], "86")
+            self.assertEqual(merged["pcie_gen"], 4)
+
+    def test_edge_cases_pcie_and_guardrails(self) -> None:
+        gpu_unknown_pcie = _make_gpu(pcie_gen=0, pcie_width=0)
+        self.assertEqual(run_safe.resolve_moe_cache_cpu_share(gpu_unknown_pcie), "0.92")
+        self.assertEqual(run_safe.resolve_moe_cache_cpu_share(gpu_unknown_pcie, "0.5"), "0.50")
+        with self.assertRaises(ValueError):
+            run_safe.resolve_moe_cache_cpu_share(gpu_unknown_pcie, "1.5")
+        with self.assertRaises(ValueError):
+            run_safe.resolve_moe_cache_cpu_share(gpu_unknown_pcie, "abc")
+
+        gpu_12gb = _make_gpu(vram_gb=12.0, vram_free_gb=11.2, pcie_gen=4)
+        warnings, errors = run_safe.check_guardrails(
+            gpu_12gb,
+            _make_mem(),
+            _make_storage(),
+            Path("models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"),
+            ctx_size=1048576,
+            kv_profile="auto",
+            extra_args=[],
+            allow_unsafe=False,
+            qwen4=True,
+            n_cpu_moe=40,
+            backbone_gb=21.5,
+        )
+        self.assertEqual(errors, [])
+        self.assertTrue(any("livres na VRAM" in w for w in warnings), f"Expected VRAM headroom warning, got: {warnings}")
+
+
+class TestSlice2ArchAndUi(unittest.TestCase):
+    def test_detect_arch_from_cmakecache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = Path(tmp) / "ik_llama.cpp"
+            bdir = eng / "build"
+            bdir.mkdir(parents=True)
+            (bdir / "CMakeCache.txt").write_text(
+                "GGML_CUDA:BOOL=ON\nCMAKE_CUDA_ARCHITECTURES:STRING=75\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(run_safe.detect_built_cuda_arch(eng), "75")
+
+    def test_detect_arch_stamp_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = Path(tmp) / "ik_llama.cpp"
+            bdir = eng / "build"
+            bdir.mkdir(parents=True)
+            (bdir / "CMakeCache.txt").write_text(
+                "CMAKE_CUDA_ARCHITECTURES:UNINITIALIZED=75\n",
+                encoding="utf-8",
+            )
+            (bdir / ".built_cuda_arch").write_text("86\n", encoding="utf-8")
+            self.assertEqual(run_safe.detect_built_cuda_arch(eng), "86")
+
+    def test_detect_arch_missing_dir(self) -> None:
+        self.assertIsNone(run_safe.detect_built_cuda_arch(Path("/nonexistent/path/ik_llama.cpp")))
+
+    def test_cuda_arch_mismatch_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = Path(tmp) / "ik_llama.cpp"
+            bdir = eng / "build"
+            bdir.mkdir(parents=True)
+            (bdir / ".built_cuda_arch").write_text("75\n", encoding="utf-8")
+            gpu = _make_gpu(name="NVIDIA GeForce RTX 3060", compute_cap="8.6")
+            warn = run_safe.check_cuda_arch_mismatch(gpu, eng)
+            self.assertIsNotNone(warn)
+            assert warn is not None
+            self.assertIn("sm_75", warn)
+            self.assertIn("sm_86", warn)
+            self.assertIn("make rebuild", warn)
+
+            (bdir / ".built_cuda_arch").write_text("86\n", encoding="utf-8")
+            self.assertIsNone(run_safe.check_cuda_arch_mismatch(gpu, eng))
+
+    def test_ctx_options_12gb_labels(self) -> None:
+        opts, _ = setup_wizard.build_ctx_options(
+            vram_free_gb=11.2, has_gpu=True, backend="cuda", vram_total_gb=12.0
+        )
+        by_ctx = dict(opts)
+        self.assertIn("F16", by_ctx["65536"])
+        self.assertNotIn("Q8", by_ctx["65536"])
+        self.assertIn("Q8", by_ctx["131072"])
+        self.assertNotIn("IQ4", by_ctx["131072"])
+        self.assertIn("ClassLRU", by_ctx["131072"])
+
+    def test_ctx_options_6gb_labels(self) -> None:
+        opts, _ = setup_wizard.build_ctx_options(
+            vram_free_gb=5.4, has_gpu=True, backend="cuda", vram_total_gb=6.0
+        )
+        by_ctx = dict(opts)
+        self.assertIn("IQ4", by_ctx["131072"])
+        self.assertIn("IQ4", by_ctx["262144"])
+
+    def test_tray_presets_12gb(self) -> None:
+        gpu = _make_gpu(name="NVIDIA GeForce RTX 3060", vram_gb=12.0, vram_free_gb=11.2, pcie_gen=4)
+        for lang in ("en", "pt"):
+            presets = tray_app.build_tray_ctx_presets(gpu, lang=lang)
+            self.assertEqual([p[0] for p in presets], [32768, 65536, 131072, 262144])
+            by_ctx = {ctx: (title, sub, badge) for ctx, title, sub, badge in presets}
+            self.assertEqual(by_ctx[32768][2], "~55 tok/s")
+            self.assertEqual(by_ctx[65536][2], "~54 tok/s")
+            self.assertEqual(by_ctx[131072][2], "~53 tok/s")
+            self.assertEqual(by_ctx[262144][2], "~52 tok/s")
+            for ctx, _title, sub, badge in presets:
+                self.assertNotIn("~31.5 tok/s", badge)
+                self.assertNotIn("~31.5 tok/s", sub)
+                if ctx in (131072, 262144):
+                    self.assertNotIn("IQ4", sub)
+                    self.assertNotIn("IQ4", badge)
+                    self.assertIn("Q8", sub)
+
+    def test_tray_presets_6gb_and_unbenchmarked_gpu(self) -> None:
+        gpu_1660 = _make_gpu(
+            name="NVIDIA GeForce GTX 1660 SUPER",
+            vram_gb=6.0,
+            vram_free_gb=5.4,
+            compute_cap="7.5",
+            has_tensor_cores=False,
+            pcie_gen=3,
+        )
+        p1660 = {ctx: (sub, badge) for ctx, _t, sub, badge in tray_app.build_tray_ctx_presets(gpu_1660, lang="en")}
+        self.assertEqual(p1660[32768][1], "~40 tok/s")
+        self.assertEqual(p1660[262144][1], "~31.5 tok/s")
+
+        # Unbenchmarked GPU (e.g. RTX 3060 8 GB or RTX 4090) must not show fabricated tok/s
+        gpu_4090 = _make_gpu(name="NVIDIA GeForce RTX 4090", vram_gb=24.0, vram_free_gb=23.0, compute_cap="8.9")
+        for _ctx, _t, _sub, badge in tray_app.build_tray_ctx_presets(gpu_4090, lang="en"):
+            self.assertNotIn("tok/s", badge)
+
+        gpu_3060_8gb = _make_gpu(name="NVIDIA GeForce RTX 3060", vram_gb=8.0, vram_free_gb=7.4, compute_cap="8.6")
+        self.assertIsNone(tray_app.lookup_benchmarked_speeds(gpu_3060_8gb))
+
+    def test_tray_gpu_temp_classification(self) -> None:
+        self.assertEqual(tray_app.classify_gpu_temp(None), "unknown")
+        self.assertEqual(tray_app.classify_gpu_temp(32), "cool")
+        self.assertEqual(tray_app.classify_gpu_temp(64), "cool")
+        self.assertEqual(tray_app.classify_gpu_temp(65), "warm")
+        self.assertEqual(tray_app.classify_gpu_temp(77), "warm")
+        self.assertEqual(tray_app.classify_gpu_temp(78), "hot")
+
+    def test_tray_cyber_strings_per_gpu(self) -> None:
+        gpu_3060 = _make_gpu(name="NVIDIA GeForce RTX 3060", vram_gb=12.0, vram_free_gb=11.2, pcie_gen=4)
+        s3060 = tray_app.build_tray_cyber_strings(gpu_3060, lang="pt")
+        self.assertEqual(s3060["cyber_warn_pill"], "⚠ ~23 tok/s")
+        self.assertIn("~23 tok/s", s3060["cyber_sub_on"])
+        self.assertIn("~53", s3060["cyber_tooltip"])
+
+        gpu_1660 = _make_gpu(
+            name="NVIDIA GeForce GTX 1660 SUPER",
+            vram_gb=6.0,
+            vram_free_gb=5.4,
+            compute_cap="7.5",
+            has_tensor_cores=False,
+            pcie_gen=3,
+        )
+        s1660 = tray_app.build_tray_cyber_strings(gpu_1660, lang="en")
+        self.assertEqual(s1660["cyber_warn_pill"], "⚠ ~19 tok/s")
+
+        gpu_4090 = _make_gpu(name="NVIDIA GeForce RTX 4090", vram_gb=24.0, vram_free_gb=23.0, compute_cap="8.9")
+        s4090 = tray_app.build_tray_cyber_strings(gpu_4090, lang="en")
+        self.assertNotIn("tok/s", s4090["cyber_warn_pill"])
+        self.assertNotIn("tok/s", s4090["cyber_sub_on"])
+
+    def test_compare_runs_backwards_compat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_json = Path(tmp) / "old.json"
+            new_json = Path(tmp) / "new.json"
+            old_json.write_text(
+                json.dumps(
+                    {
+                        "label": "legacy-1660",
+                        "engine": "ik_llama.cpp",
+                        "gpu": "NVIDIA GeForce GTX 1660 SUPER",
+                        "model_file": "Qwen4-35B-A3B-UD-IQ4_XS.gguf",
+                        "config": {"ncmoe": 40, "ctx": 4096},
+                        "metrics": {"prefill_tok_s": 50.0, "decode_tok_s": 22.0, "peak_vram_mib": 3200.0},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            new_json.write_text(
+                json.dumps(
+                    {
+                        "label": "rtx3060-128k",
+                        "engine": "ik_llama.cpp",
+                        "gpu": "NVIDIA GeForce RTX 3060",
+                        "model_file": "Qwen4-35B-A3B-UD-IQ4_XS.gguf",
+                        "config": {
+                            "ncmoe": 40,
+                            "ctx": 131072,
+                            "moe_cache_mib": 6016,
+                            "moe_cache_cpu_share": "0.75",
+                            "kv_profile": "q8_0 + ictk q8_0",
+                            "pcie_gen": 4,
+                        },
+                        "metrics": {"prefill_tok_s": 120.0, "decode_tok_s": 44.0, "peak_vram_mib": 10200.0},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            runs = compare_runs.load_runs([old_json, new_json])
+            self.assertEqual(len(runs), 2)
+            self.assertEqual(compare_runs.fmt_cache_kv(runs[0]["config"]), "-")
+            self.assertIn("LRU 6016M", compare_runs.fmt_cache_kv(runs[1]["config"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -163,13 +163,19 @@ def main() -> int:
     parser.add_argument("--threads", type=int, default=0, help="Threads CPU (0 = nucleos fisicos / de performance)")
     parser.add_argument("--tg", type=int, default=128, help="Tokens gerados no decode (-n)")
     parser.add_argument("--reps", type=int, default=1, help="Repeticoes para media")
+    parser.add_argument("--moe-cache-mib", type=int, default=-1, help="-1 = omitido, 0 = desativado, >0 = ClassLRU MiB")
+    parser.add_argument("--moe-cache-cpu-share", default="auto", help="Fracao CPU nos misses do ClassLRU ('auto' ou 0.00..1.00)")
+    parser.add_argument("--kv-profile", default="", help="Perfil KV opcional (auto, f16, q8_0, q6_q4, q4_0, iq4_nl)")
+    parser.add_argument("--spec-type", default="", help="Decoding especulativo opcional (ex: mtp:n_max=1,p_min=0.0 ou ngram-mod)")
     parser.add_argument("--ram-headroom", type=float, default=6.0, help="Folga obrigatoria de RAM livre (GiB, padrao: 6.0)")
     parser.add_argument("--extra-args", default="", help="Flags extras opcionais")
     args = parser.parse_args()
 
-    if args.threads <= 0:
-        from doctor import detect_cpu  # noqa: E402
+    from doctor import detect_cpu, detect_gpu  # noqa: E402
+    from run_safe import resolve_kv_types, resolve_moe_cache_cpu_share  # noqa: E402
 
+    gpu = detect_gpu()
+    if args.threads <= 0:
         args.threads = max(1, detect_cpu().physical_cores)
 
     cli_bin, engine_name = find_cli_binary(args.llama_cli)
@@ -261,6 +267,29 @@ def main() -> int:
             cmd.extend(["-ncmoe", str(args.ncmoe)])
     if "-fa" in help_text:
         cmd.extend(["-fa", "on"])
+
+    eff_kv_label = ""
+    if args.kv_profile.strip():
+        ctk, ctv, ictk, eff_kv_label = resolve_kv_types(
+            args.ctx, gpu.vram_gb, kv_profile=args.kv_profile.strip(), backend=gpu.backend, qwen4=qwen4
+        )
+        if ctk and ctv and "-ctk" in help_text and "-ctv" in help_text:
+            cmd.extend(["-ctk", ctk, "-ctv", ctv])
+        if qwen4 and ictk and "-ictk" in help_text:
+            cmd.extend(["-ictk", ictk])
+
+    eff_cpu_share: Optional[str] = None
+    if qwen4 and args.moe_cache_mib > 0 and "--moe-cache-mib" in help_text:
+        eff_cpu_share = resolve_moe_cache_cpu_share(gpu, args.moe_cache_cpu_share)
+        cmd.extend(["--moe-cache-mib", str(args.moe_cache_mib)])
+        if "--moe-cache-policy" in help_text:
+            cmd.extend(["--moe-cache-policy", "classlru"])
+        if "--moe-cache-cpu-share" in help_text:
+            cmd.extend(["--moe-cache-cpu-share", eff_cpu_share])
+
+    if args.spec_type.strip() and "--spec-type" in help_text:
+        cmd.extend(["--spec-type", args.spec_type.strip()])
+
     if args.extra_args.strip():
         cmd.extend(args.extra_args.strip().split())
 
@@ -358,6 +387,11 @@ def main() -> int:
             "pp_tokens": last_pp_tok,
             "tg_tokens": last_tg_tok or args.tg,
             "reps": args.reps,
+            "moe_cache_mib": args.moe_cache_mib if args.moe_cache_mib >= 0 else None,
+            "moe_cache_cpu_share": eff_cpu_share,
+            "kv_profile": eff_kv_label or (args.kv_profile.strip() or None),
+            "pcie_gen": gpu.pcie_gen if gpu.detected else None,
+            "spec_type": args.spec_type.strip() or None,
         },
         "metrics": {
             "prefill_tok_s": pp_avg,

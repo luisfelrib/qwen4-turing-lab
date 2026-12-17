@@ -34,6 +34,28 @@ def load_runs(paths: List[Path]) -> List[Dict[str, Any]]:
     return runs
 
 
+def short_gpu(raw: str) -> str:
+    s = (raw or "-").split(",")[0].replace("NVIDIA GeForce ", "").replace("NVIDIA ", "").strip()
+    return s[:22] if len(s) > 22 else s
+
+
+def fmt_cache_kv(cfg: Dict[str, Any]) -> str:
+    parts: List[str] = []
+    cache = cfg.get("moe_cache_mib")
+    cs = cfg.get("moe_cache_cpu_share")
+    if isinstance(cache, (int, float)) and cache > 0:
+        parts.append(f"LRU {int(cache)}M" + (f" (cs={cs})" if cs else ""))
+    elif cache == 0:
+        parts.append("no-LRU")
+    kv = cfg.get("kv_profile")
+    if kv:
+        parts.append(str(kv).split(" ")[0])
+    spec = cfg.get("spec_type")
+    if spec:
+        parts.append(f"spec:{spec}")
+    return " / ".join(parts) if parts else "-"
+
+
 def main() -> int:
     if len(sys.argv) >= 2:
         paths = [Path(arg) for arg in sys.argv[1:]]
@@ -47,15 +69,16 @@ def main() -> int:
         return 0
 
     base = runs[0]["metrics"]
-    print("| Execucao | Engine | Modelo | Prefill (tok/s) | Decode (tok/s) | Delta Decode | Pico VRAM (MiB) |")
+    print("| Execucao | GPU | Cache / KV | Prefill (tok/s) | Decode (tok/s) | Delta Decode | Pico VRAM (MiB) |")
     print("| :--- | :--- | :--- | ---: | ---: | ---: | ---: |")
     for idx, run in enumerate(runs):
         m = run["metrics"]
+        cfg = run.get("config") if isinstance(run.get("config"), dict) else {}
         delta = "baseline" if idx == 0 else fmt_delta(base.get("decode_tok_s"), m.get("decode_tok_s"))
         print(
             f"| {run.get('label', '-')} "
-            f"| {run.get('engine', '-')} "
-            f"| {run.get('model_file', '-')} "
+            f"| {short_gpu(str(run.get('gpu', '-')))} "
+            f"| {fmt_cache_kv(cfg)} "
             f"| {m.get('prefill_tok_s', '-')} "
             f"| {m.get('decode_tok_s', '-')} "
             f"| {delta} "

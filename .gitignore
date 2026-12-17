@@ -22,6 +22,9 @@ models/*
 results/*
 !results/.gitkeep
 
+# Local work plans / specs (never committed to public repo)
+.specs/
+
 # Build artifacts (C/CUDA/llama.cpp)
 build/
 third_party/

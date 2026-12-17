@@ -410,14 +410,27 @@ def build_metal_ctx_options(
     return opts, default_idx
 
 
+def _short_kv_tag(ctk: Optional[str], ctv: Optional[str], ictk: Optional[str]) -> str:
+    if ctk is None and ctv is None:
+        return "F16+i8" if ictk == "q8_0" else "F16"
+    if ctk == "q8_0" and ctv == "q8_0":
+        return "Q8+i8" if ictk == "q8_0" else "Q8"
+    if ctk == "iq4_nl" and ctv == "iq4_nl":
+        return "IQ4+i8" if ictk == "q8_0" else "IQ4"
+    if ctk == "q6_0" and ctv == "q4_0":
+        return "Q6/4+i8" if ictk == "q8_0" else "Q6/4"
+    return f"{(ctk or 'f16').upper()}"
+
+
 def build_ctx_options(
     vram_free_gb: float,
     has_gpu: bool,
     current_ctx: Optional[int] = None,
     backend: str = "cuda",
     ram_total_gb: float = 0.0,
+    vram_total_gb: float = 0.0,
 ) -> Tuple[List[Tuple[str, str]], int]:
-    """Monta opcoes de contexto com estimativa de VRAM restante e tag [Atual]."""
+    """Monta opcoes de contexto com estimativa real de KV + ClassLRU e tag [Atual]."""
     if backend == "metal":
         return build_metal_ctx_options(ram_total_gb, current_ctx)
     if not has_gpu or vram_free_gb < 3.0:
@@ -439,21 +452,51 @@ def build_ctx_options(
             out.append((val, f"{desc}{tag_s}"))
         return out, rec_idx
 
-    base_gb = 2.60
+    from doctor import GPUInfo  # noqa: E402
+    from run_safe import (  # noqa: E402
+        QWEN4_TOTAL_LAYERS,
+        compute_auto_moe_cache_mib,
+        estimate_kv_cache_gb,
+        resolve_kv_types,
+    )
+
+    eff_total = vram_total_gb if vram_total_gb > 0 else vram_free_gb
+    sim_gpu = GPUInfo(
+        detected=True,
+        name="CUDA GPU",
+        vram_gb=eff_total,
+        vram_used_gb=round(max(0.0, eff_total - vram_free_gb), 2),
+        vram_free_gb=vram_free_gb,
+        compute_cap="8.6" if eff_total > 8.5 else "7.5",
+        driver_version="",
+        has_tensor_cores=(eff_total > 8.5),
+        est_bandwidth_gbs=360.0 if eff_total > 8.5 else 336.0,
+        supports_dp4a=True,
+        backend="cuda",
+        unified_memory=False,
+    )
+
     candidates = [
-        ("16384", "16k  (F16)   ", 0.44, "+1.4GB ClassLRU cache (~40-42 tok/s!)"),
-        ("32768", "32k  (F16+i8)", 0.78, "+1.0GB ClassLRU cache (~38-40 tok/s)"),
-        ("65536", "64k  (Q8+i8) ", 0.83, "+1.0GB ClassLRU cache (~38-39 tok/s)"),
-        ("131072", "128k (IQ4+i8)", 0.97, "+0.9GB ClassLRU (~37-39 tok/s!) | sweet spot"),
-        ("262144", "256k (IQ4+i8)", 1.88, "contexto ultra-longo na VRAM (~31.5 tok/s)"),
+        (16384, "16k "),
+        (32768, "32k "),
+        (65536, "64k "),
+        (131072, "128k"),
+        (262144, "256k"),
     ]
 
     opts: List[Tuple[str, str]] = []
     auto_rec_idx = 3 if vram_free_gb >= 4.7 else 0
 
     default_idx = auto_rec_idx
-    for idx, (val, tag, kv_gb, note) in enumerate(candidates):
+    for idx, (ctx_val, short_k) in enumerate(candidates):
+        ctk, ctv, ictk, _ = resolve_kv_types(ctx_val, eff_total, kv_profile="auto", backend="cuda", qwen4=True)
+        kv_tag = _short_kv_tag(ctk, ctv, ictk)
+        kv_gb = estimate_kv_cache_gb(ctx_val, eff_total, kv_profile="auto", backend="cuda")
+        base_gb = 2.70 if ctx_val >= 131072 else 2.60
         left = round(vram_free_gb - (base_gb + kv_gb), 2)
+        cache_mib = compute_auto_moe_cache_mib(sim_gpu, ctx_val, QWEN4_TOTAL_LAYERS, False, kv_profile="auto")
+
+        tag = f"{short_k} ({kv_tag:<6})"
         if left >= 1.5:
             status = f"{C_GREEN}~{left:.1f}GB livres{C_RESET}"
         elif left >= 0.70:
@@ -461,14 +504,21 @@ def build_ctx_options(
         else:
             status = f"{C_RED}~{left:.1f}GB livres{C_RESET}"
 
+        if cache_mib > 0:
+            lru_gb = cache_mib / 1024.0
+            suffix = " | sweet spot" if ctx_val == 131072 else ""
+            note = f"+{lru_gb:.1f}GB ClassLRU{suffix}"
+        else:
+            note = "contexto ultra-longo na VRAM (sem ClassLRU)"
+
         tags = []
-        if current_ctx and int(val) == current_ctx:
+        if current_ctx and ctx_val == current_ctx:
             tags.append(f"{C_YELLOW}Atual{C_RESET}")
             default_idx = idx
         if idx == auto_rec_idx:
             tags.append(f"{C_GREEN}Rec.{C_RESET}")
         tag_s = f" [{ ' · '.join(tags) }]" if tags else ""
-        opts.append((val, f"{tag} | {status} | {note}{tag_s}"))
+        opts.append((str(ctx_val), f"{tag} | {status} | {note}{tag_s}"))
 
     return opts, default_idx
 
@@ -625,13 +675,29 @@ def run_build_step(cuda_arch: str, stepper_block: str = "") -> bool:
         if (not is_metal) and patch.exists():
             chk = subprocess.run(["git", "-C", str(repo_dir), "apply", "--check", str(patch)], stderr=subprocess.DEVNULL)
             if chk.returncode == 0:
-                draw_build_panel("Aplicando patch Turing SM 7.5 (BF16)", 5, "patches/ik_llama_sm75_bf16.patch")
+                draw_build_panel(
+                    "Aplicando guarda condicional BF16 (SM 7.5; inocuo em >= SM 8.0)",
+                    5,
+                    "patches/ik_llama_sm75_bf16.patch",
+                )
                 subprocess.run(["git", "-C", str(repo_dir), "apply", str(patch)], stdout=logf, stderr=subprocess.STDOUT)
+
+        from run_safe import detect_built_cuda_arch  # noqa: E402
+
+        build_dir = repo_dir / "build"
+        prev_arch = detect_built_cuda_arch(repo_dir)
+        if (not is_metal) and cuda_arch != "cpu" and prev_arch and prev_arch != cuda_arch and build_dir.exists():
+            draw_build_panel(
+                f"Limpando build anterior (sm_{prev_arch} -> sm_{cuda_arch})",
+                6,
+                f"rm -rf {build_dir}",
+            )
+            shutil.rmtree(build_dir, ignore_errors=True)
 
         cmake_cmd = [
             "cmake",
             "-B",
-            str(repo_dir / "build"),
+            str(build_dir),
             "-S",
             str(repo_dir),
             "-DGGML_NATIVE=ON",
@@ -688,6 +754,12 @@ def run_build_step(cuda_arch: str, stepper_block: str = "") -> bool:
         if rc != 0:
             show_build_error("cmake --build", recent_lines)
             return False
+
+        if (not is_metal) and cuda_arch not in ("cpu", "metal", ""):
+            try:
+                (repo_dir / "build" / ".built_cuda_arch").write_text(f"{cuda_arch}\n", encoding="utf-8")
+            except OSError:
+                pass
 
         if not Path(".venv/bin/hf").exists():
             draw_build_panel("Criando .venv isolado (huggingface_hub)", 96, "python3 -m venv .venv && pip install huggingface_hub")
@@ -752,6 +824,7 @@ def run_download_step(quant: str, stepper_block: str = "") -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Wizard TUI interativo do qwen4-turing-lab")
     parser.add_argument("--config-only", action="store_true", help="Apenas altera quant, contexto e folga de RAM")
+    parser.add_argument("--rebuild-only", action="store_true", help="Recompila o engine para a GPU atual sem mexer em modelos/perfil")
     args = parser.parse_args()
 
     existing = load_existing_profile()
@@ -767,6 +840,16 @@ def main() -> int:
     tools = detect_toolchain()
     estimates = [estimate_quant(p, gpu, cpu, mem, storage) for p in QUANT_PROFILES]
     base_profile = build_profile_summary(gpu, mem, storage, tools, estimates)
+
+    if args.rebuild_only:
+        target_arch = str(base_profile.get("recommended_cuda_arch", "cpu"))
+        print(f"[INFO] Recompilando {engine_name()} para {gpu.name} (target={target_arch})...")
+        ok = run_build_step(target_arch)
+        if not ok:
+            return 1
+        save_hardware_profile(base_profile, PROFILE_PATH)
+        print(f"{C_GREEN}[OK] {engine_name()} recompilado com sucesso (target={target_arch}).{C_RESET}")
+        return 0
 
     steps = ["Hardware", "Quant", "Contexto", "RAM"] if args.config_only else ["Hardware", "Quant", "Contexto", "RAM", "Instalar"]
 
@@ -843,16 +926,24 @@ def main() -> int:
 
         # ── Passo 3: Contexto ──────────────────────────────────────────────
         ctx_opts, default_ctx_idx = build_ctx_options(
-            gpu.vram_free_gb, gpu.detected, current_ctx=cur_ctx, backend=gpu.backend, ram_total_gb=mem.ram_total_gb
+            gpu.vram_free_gb,
+            gpu.detected,
+            current_ctx=cur_ctx,
+            backend=gpu.backend,
+            ram_total_gb=mem.ram_total_gb,
+            vram_total_gb=gpu.vram_gb,
+        )
+        kv_hint = (
+            "30/40 camadas sao DeltaNet (fixo); <=64k usa F16 puro e >=128k usa Q8_0 + -ictk q8_0."
+            if gpu.vram_gb > 8.5
+            else "30/40 camadas sao DeltaNet (fixo); >=128k usa IQ4_NL + -ictk q8_0 (100% em 66k tokens!)."
         )
         chosen_ctx = int(
             tui_select(
                 "Passo 3 — Contexto padrao (usado em make cli / web / full)",
                 ctx_opts,
                 default_idx=default_ctx_idx,
-                subtitle_lines=[
-                    f"{C_DIM}30/40 camadas sao DeltaNet (fixo); >=128k usa IQ4_NL + -ictk q8_0 (100% em 66k tokens!).{C_RESET}"
-                ],
+                subtitle_lines=[f"{C_DIM}{kv_hint}{C_RESET}"],
                 header_block=render_stepper(steps, 2),
             )
         )
@@ -919,15 +1010,25 @@ def main() -> int:
             return 0
 
         # ── Passo 5: Build & Download ──────────────────────────────────────
+        from run_safe import detect_built_cuda_arch  # noqa: E402
+
         built = is_engine_built()
         downloaded = is_model_downloaded(chosen_quant)
         cuda_arch_str = profile["recommended_cuda_arch"]
         eng = engine_name()
-        built_badge = (
-            f"{C_GREEN}✓ Ja compilado{C_RESET}"
-            if built
-            else f"{C_YELLOW}○ Pendente ({'Metal' if cuda_arch_str == 'metal' else f'CUDA_ARCH={cuda_arch_str}'}){C_RESET}"
+        built_arch = detect_built_cuda_arch(Path(f"third_party/{eng}")) if built else None
+        arch_mismatch = bool(
+            built
+            and cuda_arch_str not in ("metal", "cpu")
+            and built_arch
+            and built_arch != cuda_arch_str
         )
+        if built and arch_mismatch:
+            built_badge = f"{C_YELLOW}! Compilado p/ sm_{built_arch} (GPU atual: sm_{cuda_arch_str}){C_RESET}"
+        elif built:
+            built_badge = f"{C_GREEN}✓ Ja compilado{C_RESET}"
+        else:
+            built_badge = f"{C_YELLOW}○ Pendente ({'Metal' if cuda_arch_str == 'metal' else f'CUDA_ARCH={cuda_arch_str}'}){C_RESET}"
         dl_badge = f"{C_GREEN}✓ Ja baixado em models/{chosen_quant}/{C_RESET}" if downloaded else f"{C_YELLOW}○ Pendente de download{C_RESET}"
         sync_status = [
             f"Config salva : {C_BOLD}{chosen_quant}{C_RESET} @ {C_BOLD}{chosen_ctx:,}{C_RESET} ctx | folga {C_BOLD}{chosen_ram_headroom:.0f} GB RAM{C_RESET}",
@@ -935,7 +1036,18 @@ def main() -> int:
             f"Modelo {chosen_quant}: {dl_badge}",
         ]
 
-        if built and downloaded:
+        if built and arch_mismatch and downloaded:
+            sync_opts = [
+                ("rebuild", f"Recompilar {eng} para sm_{cuda_arch_str} agora {C_GREEN}(Rec.){C_RESET}"),
+                ("done", f"Manter build sm_{built_arch} por enquanto e finalizar"),
+            ]
+        elif built and arch_mismatch and not downloaded:
+            sync_opts = [
+                ("all", f"Recompilar {eng} (sm_{cuda_arch_str}) + baixar {chosen_quant} agora {C_GREEN}(Rec.){C_RESET}"),
+                ("rebuild", f"Apenas recompilar {eng} para sm_{cuda_arch_str}"),
+                ("done", "Apenas salvar configuracao e sair"),
+            ]
+        elif built and downloaded:
             sync_opts = [
                 ("done", f"Tudo pronto — finalizar agora {C_GREEN}(Nada pendente!){C_RESET}"),
                 ("rebuild", f"Recompilar {eng} mesmo assim"),

@@ -78,4 +78,42 @@ Why did Paolo Rosson's bare-metal C engine on a **Galaxy Z Fold 8 (Qualcomm Hexa
 | **On-chip SRAM fusion** | L2/Shared memory helps (`0.76 ms` DeltaNet), but GDDR6 is already 336 GB/s. | Fusing an entire MoE layer inside **8 MB of on-chip NPU TCM/SRAM** avoids 5×–10× slower LPDDR5X round-trips. |
 | **Gap to silicon ceiling** | **Small (~25–30% left)** after `ClassLRU + cpu-share 0.92`. | **Massive (5×–10×)** — custom bare-metal C is the *only* way to reach usable speeds. |
 
-**Bottom line:** Always measure the hardware roofline first. On **mobile NPUs / exotic accelerators**, custom bare-metal engines are transformative; on **consumer x86 + NVIDIA GPUs**, understanding the memory hierarchy (DDR4 vs PCIe 3.0 vs GDDR6 + NVMe) and configuring dynamic ClassLRU caching captures almost all of the hardware's real speed in minutes.
+**Bottom line:** Always measure the hardware roofline first. On **mobile NPUs / exotic accelerators**, custom bare-metal engines are transformative; on **consumer x86 + NVIDIA GPUs**, understanding the memory hierarchy (DDR4 vs PCIe vs GDDR6 + NVMe) and configuring dynamic ClassLRU caching captures almost all of the hardware's real speed in minutes.
+
+---
+
+## 5. Ampere SM 8.6 & PCIe 4.0 Addendum (RTX 3060 12 GB on the Same Host)
+
+When we swapped the GTX 1660 SUPER 6 GB (Turing SM 7.5, PCIe 3.0) for an **RTX 3060 12 GB (Ampere SM 8.6, PCIe 4.0 x16, Tensor Cores, 360 GB/s)** in the exact same Ryzen 5 5600X + 32 GB DDR4 + B550M DS3H machine and recompiled `ik_llama.cpp` for `sm_86`, we re-ran `make roofline` and a controlled sweep (`TG=512`, `CTX=32768`, `UD-IQ4_XS`).
+
+### A. Side-by-Side Hardware Roofline (`make roofline`)
+
+| Hardware Component (per token) | GTX 1660 SUPER (SM 7.5, PCIe 3.0) | RTX 3060 12 GB (SM 8.6, PCIe 4.0) | Delta |
+| :--- | ---: | ---: | ---: |
+| **CPU DDR4 pure read (`510 MiB`, 6 threads)** | `21.92 ms` (`24.4 GB/s`) | `16.41 ms` (`32.6 GB/s`) | Same host RAM |
+| **GPU `IQ4_XS` GEMV (`320 experts` on GDDR6)** | `4.73 ms` (`113.0 GB/s`) | **`1.78 ms` (`300.4 GB/s`)** | **2.66× faster** |
+| **GPU fused Gated DeltaNet (`30 layers`)** | `0.76 ms` | **`0.51 ms`** (`0.02 ms/layer`) | **1.49× faster** |
+| **Real NVMe Engram (`16 preads / 10.73 GiB`)** | `2.71 ms` | **`1.65 ms`** | Warm NVMe |
+| **80× PCIe GPU↔CPU syncs (`8 KB/layer`)** | `0.44 ms` | **`0.43 ms`** | Negligible |
+
+### B. ClassLRU-First (`--ncmoe 40`) vs. Static Layer Offload (`--ncmoe 26`)
+
+| Strategy (`32K F16`, `TG=512`, warm) | Prefill | **Decode** | Peak VRAM | Verdict |
+| :--- | ---: | ---: | ---: | :--- |
+| `nocache` (`--ncmoe 40 --moe-cache-mib 0`) | `134.29 tok/s` | `33.85 tok/s` | `3,765 MiB` | Baseline |
+| Static split (`--ncmoe 26`, 14 layers pinned, no LRU) | `132.92 tok/s` | `41.92 tok/s` | `9,568 MiB` | Pins cold experts |
+| **`ClassLRU 6912 MiB` (`--ncmoe 40`, `cs=0.92`)** | **`135.28 tok/s`** | **`55.98 tok/s`** | `10,821 MiB` | **+33.5% over static split!** |
+
+Pinning 14 layers statically wastes VRAM on cold experts in layers `0..13` while leaving layers `14..39` completely uncached. Dynamic **ClassLRU across all 40 layers** beats static layer pinning decisively (`55.98` vs `41.92 tok/s`).
+
+### C. Empirical `--moe-cache-cpu-share` Sweep on PCIe 4.0 (`ClassLRU 6912 MiB`, `TG=512`)
+
+| `--moe-cache-cpu-share` | Prefill | **Decode** | Notes |
+| :---: | ---: | ---: | :--- |
+| `0.00` *(all misses over PCIe 4.0)* | `128.43 tok/s` | `49.99 tok/s` | Still slower than DDR4 (`32.6 GB/s > ~24 GB/s` PCIe 4.0) |
+| `0.50` | `126.50 tok/s` | `51.83 tok/s` | — |
+| `0.75` *(3-rep avg)* | `134.10 tok/s` | `55.22 tok/s` | Close runner-up (`55.08 / 55.43 / 55.15`) |
+| `0.85` | `130.96 tok/s` | `51.81 tok/s` | — |
+| **`0.92` *(3-rep avg — winner)*** | **`135.28 tok/s`** | **`55.98 tok/s`** | **3/3 reps beat `0.75` (`56.44 / 55.58 / 55.92`)** |
+
+**Key takeaway:** Even on **PCIe 4.0 x16 (~24 GB/s)**, local dual-channel DDR4 (`32.6 GB/s` measured) remains faster than uploading missed experts over PCIe. Keeping **`cpu-share 0.92`** alongside **ClassLRU-first** is the verified optimum on both PCIe 3.0 and PCIe 4.0 desktops. Meanwhile, Ampere's Tensor Cores pushed real **66,117-token long-context prefill** to **`277 tok/s`** (2.3× faster than Turing) with **8/8 short + 6/6 @ 66.1K quality** and **`11,126 MiB`** peak VRAM (`1.14 GiB` free for desktop display).

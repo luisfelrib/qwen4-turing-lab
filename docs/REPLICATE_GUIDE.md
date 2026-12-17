@@ -26,8 +26,8 @@ Preste atenção em 4 números que definem 90% da sua estratégia:
 | Perfil de Hardware | Quant Recomendado | Onde colocar cada parte | Expectativa realista (decode) |
 | :--- | :--- | :--- | :--- |
 | **4–6 GB VRAM + 16 GB RAM + NVMe** | `UD-IQ2_XXS` (~13–15 GB) + `Engram IQ4_NL` (11.5 GB) | Atenção + shared experts na VRAM; experts em RAM (`-ncmoe` / `-ot`); Engram via `mmap` no NVMe | ~12–25 tok/s (qualidade reduzida em código/lógica) |
-| **6–8 GB VRAM + 32 GB RAM + NVMe** *(ex: GTX 1660 Super / RTX 3060 8GB)* | **`UD-IQ4_XS`** (~21 GB) ou `UD-IQ3_XXS` (~17 GB) + `Engram IQ4_NL` (11.5 GB) | Atenção + shared + camadas iniciais na VRAM; routed experts na RAM; Engram no NVMe | **~10–22 tok/s** com ótima qualidade |
-| **12–16 GB VRAM + 32 GB RAM + NVMe** | `UD-IQ4_XS` (~21 GB) ou `UD-IQ3_XXS` + `Engram IQ4_NL` | Maioria das camadas na VRAM; apenas excedente de experts na RAM; Engram no NVMe | ~25–55 tok/s |
+| **6–8 GB VRAM + 32 GB RAM + NVMe** *(ex: GTX 1660 Super / RTX 3060 8GB)* | **`UD-IQ4_XS`** (~21 GB) ou `UD-IQ3_XXS` (~17 GB) + `Engram IQ4_NL` (11.5 GB) | Atenção + shared + KV (`IQ4_NL` >=128K) + **ClassLRU dinâmico** na VRAM; experts na RAM (`--n-cpu-moe 40`); Engram no NVMe (`-dple`) | **~31.5–41.8 tok/s** medidos na 1660 Super (256K a 32K) com 8/8 + 6/6 @ 66K |
+| **12–16 GB VRAM + 32 GB RAM + NVMe** *(ex: RTX 3060 12GB / 4060 Ti 16GB)* | **`UD-IQ4_XS`** (~21 GB) + `Engram IQ4_NL` (11.5 GB) | Atenção + shared + KV `F16`/`Q8_0` + **ClassLRU 4.4–6.8 GB** em todas as 40 camadas (`--n-cpu-moe 40`, `cs=0.92`); Engram no NVMe | **~52.0–56.0 tok/s** medidos na RTX 3060 12 GB (256K `Q8_0` a 32K `F16`, 277 tok/s prefill @ 66K) |
 | **24 GB VRAM + NVMe** *(RTX 3090/4090)* | `UD-IQ4_XS` (~21 GB) + `Engram IQ4_NL` | Backbone inteiro na VRAM; Engram no NVMe/RAM | ~80–140+ tok/s |
 | **Apple Silicon 16 GB Unified** | `UD-IQ2_XXS` + `Engram IQ4_NL` | Atenção + parte dos experts no Metal, resto na CPU (`--n-cpu-moe`); backbone maior que a RAM útil → experts paginados do SSD | lento (um dígito a ~13 tok/s), qualidade reduzida |
 | **Apple Silicon 24–32 GB Unified** | `UD-IQ4_XS` / `UD-Q4_K_XL` + `Engram IQ4_NL` | Memória unificada (alta banda) + Engram via `mmap` SSD | ~35–75 tok/s |
@@ -56,7 +56,7 @@ Pergunte-se:
 3. **Ele tem tabelas esparsas de lookup (tipo Engram / PLE)?** Se sim, tirar da RAM via `mmap`/`pread`/`io_uring` no NVMe economiza dezenas de GB instantaneamente.
 
 ### B. Fluxo científico mínimo (sem se enganar)
-1. **Escolha o baseline certo para hardware consumer:** comece pelo **`ik_llama.cpp`** (melhor desempenho pronto-pra-uso em offload híbrido MoE) ou `llama.cpp` upstream, compilados com `CMAKE_CUDA_ARCHITECTURES` do seu chip (`75` para GTX 16xx/RTX 20xx, `86` para RTX 30xx, `89` para RTX 40xx).
+1. **Escolha o baseline certo para hardware consumer:** comece pelo **`ik_llama.cpp`** (melhor desempenho pronto-pra-uso em offload híbrido MoE) ou `llama.cpp` upstream, compilados com `CMAKE_CUDA_ARCHITECTURES` do seu chip (`75` para GTX 16xx/RTX 20xx, `86` para RTX 30xx, `89` para RTX 40xx). Se trocar de GPU depois, rode **`make rebuild`** para recompilar os kernels nativos sem apagar modelos nem preferências salvas.
 2. **Use `make dry` antes de subir:** inspecione as flags geradas automaticamente (principalmente `-ot per_layer_token_embd=CPU`, `-dple -dexp` para travar o Engram no NVMe e `--n-cpu-moe` calibrado para sua GPU) e evite armadilhas conhecidas como `-rtr` com CUDA híbrido em K-quants.
 3. **Feche uma suite de qualidade fixa** (`eval/prompts.json`) e rode no baseline antes de otimizar qualquer coisa.
 4. **Mude uma variável por vez:**

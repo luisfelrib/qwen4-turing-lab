@@ -84,6 +84,54 @@ def find_free_port(preferred: int, host: str = "127.0.0.1", max_tries: int = 50)
     return preferred
 
 
+def detect_built_cuda_arch(engine_dir: Path = Path("third_party/ik_llama.cpp")) -> Optional[str]:
+    """Detecta CUDA_ARCH compilado lendo build/.built_cuda_arch ou CMakeCache.txt."""
+    build_dir = engine_dir / "build"
+    if not build_dir.exists():
+        return None
+    stamp = build_dir / ".built_cuda_arch"
+    if stamp.exists():
+        try:
+            val = stamp.read_text(encoding="utf-8").strip()
+            if val:
+                return val
+        except OSError:
+            pass
+    cache = build_dir / "CMakeCache.txt"
+    if cache.exists():
+        try:
+            for line in cache.read_text(encoding="utf-8", errors="replace").splitlines():
+                m = re.match(r"^CMAKE_CUDA_ARCHITECTURES(?::[A-Za-z0-9_]+)?=(.+)$", line.strip())
+                if m:
+                    val = m.group(1).strip()
+                    if val:
+                        return val
+        except OSError:
+            pass
+    return None
+
+
+def check_cuda_arch_mismatch(
+    gpu: GPUInfo, engine_dir: Path = Path("third_party/ik_llama.cpp")
+) -> Optional[str]:
+    """Retorna aviso explicito se o binario CUDA foi compilado para outra arquitetura SM."""
+    if not gpu.detected or gpu.backend != "cuda":
+        return None
+    if gpu.compute_cap in ("N/A", "0.0", "metal", ""):
+        return None
+    current_arch = gpu.compute_cap.replace(".", "").strip()
+    built_arch = detect_built_cuda_arch(engine_dir)
+    if not built_arch:
+        return None
+    built_list = [a.strip() for a in re.split(r"[;,]", built_arch) if a.strip()]
+    if current_arch in built_list:
+        return None
+    return (
+        f"Binario compilado para sm_{built_arch}, mas a GPU ativa ({gpu.name}) e sm_{current_arch}. "
+        "Rode `make rebuild` para compilar kernels nativos (Tensor Cores/BF16) sem JIT."
+    )
+
+
 def find_binary(mode: str, explicit_bin: Optional[str]) -> Tuple[Optional[str], str]:
     """Localiza o binario e tenta identificar se e ik_llama.cpp ou llama.cpp."""
     target = "llama-server" if mode == "server" else "llama-cli"
@@ -141,7 +189,8 @@ def inspect_supported_flags(binary: Optional[str]) -> Tuple[Set[str], str]:
 
 DISPLAY_HEADROOM_GB = 0.85  # Margem extra para monitor/desktop/compositor nao engasgar
 DEFAULT_RAM_HEADROOM_GB = 6.0  # Folga obrigatoria de RAM pro SO/tmux/browser
-MOE_CACHE_CPU_SHARE = "0.92"  # Roofline: evita entupir PCIe 3.0 (12 GB/s) mantendo 92% dos misses na DDR4
+MOE_CACHE_CPU_SHARE = "0.92"  # Fallback PCIe 3.0 (12 GB/s): mantem 92% dos misses na DDR4
+MOE_CACHE_CPU_SHARE_PCIE4 = "0.92"  # Calibrado na RTX 3060 PCIe 4.0 (55.98 vs 55.22 tok/s em 0.75; DDR4 32.6 GB/s > PCIe 4.0 ~24 GB/s)
 KV_PROFILE_CHOICES = ("auto", "iq4_nl", "q4_0", "q6_q4", "q8_0", "f16")
 CYBER_MODE_CHOICES = ("off", "standby", "on")
 CYBER_LORA_DEFAULT_PATH = Path("models/lora/Qwen4-35B-A3B-Cyber-LoRA.gguf")
@@ -229,19 +278,67 @@ def estimate_kv_cache_gb(
     return round(fixed_deltanet_gb + (ctx_size / 131072.0) * per_128k_total, 2)
 
 
+def estimate_static_moe_gb(n_cpu_moe: int, backbone_gb: float = 21.5) -> float:
+    """Estima VRAM ocupada por camadas MoE fixadas estaticamente na GPU (40 - n_cpu_moe)."""
+    clamped = max(0, min(QWEN4_TOTAL_LAYERS, int(n_cpu_moe)))
+    gpu_moe_layers = max(0, QWEN4_TOTAL_LAYERS - clamped)
+    if gpu_moe_layers == 0:
+        return 0.0
+    per_layer_gb = max(0.0, backbone_gb - QWEN4_CORE_GB) / float(QWEN4_TOTAL_LAYERS)
+    return round(gpu_moe_layers * per_layer_gb, 2)
+
+
+def resolve_moe_cache_cpu_share(gpu: GPUInfo, override: str = "auto") -> str:
+    """Resolve --moe-cache-cpu-share: override explicito [0..1] ou adaptativo por geracao PCIe."""
+    raw = (override or "auto").strip().lower()
+    if raw in ("", "auto"):
+        pcie_gen = int(getattr(gpu, "pcie_gen", 0) or 0)
+        return MOE_CACHE_CPU_SHARE_PCIE4 if pcie_gen >= 4 else MOE_CACHE_CPU_SHARE
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"Valor invalido para --moe-cache-cpu-share: '{override}' (use 'auto' ou 0.00..1.00)") from exc
+    if (not math.isfinite(val)) or val < 0.0 or val > 1.0:
+        raise ValueError(f"Valor fora da faixa [0.00, 1.00] para --moe-cache-cpu-share: '{override}'")
+    return f"{val:.2f}"
+
+
+def _parse_cpu_share_arg(value: str) -> str:
+    raw = (value or "auto").strip().lower()
+    if raw in ("", "auto"):
+        return "auto"
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"Valor invalido para --moe-cache-cpu-share: '{value}' (use 'auto' ou float entre 0.0 e 1.0)"
+        ) from exc
+    if (not math.isfinite(val)) or val < 0.0 or val > 1.0:
+        raise argparse.ArgumentTypeError(
+            f"Valor fora da faixa [0.0, 1.0] para --moe-cache-cpu-share: '{value}'"
+        )
+    return f"{val:.2f}"
+
+
 def compute_auto_moe_cache_mib(
-    gpu: GPUInfo, ctx_size: int, n_cpu_moe: int, safe_vram: bool, kv_profile: str = "auto"
+    gpu: GPUInfo,
+    ctx_size: int,
+    n_cpu_moe: int,
+    safe_vram: bool,
+    kv_profile: str = "auto",
+    backbone_gb: float = 21.5,
 ) -> int:
-    """Calcula orcamento seguro para ClassLRU MoE Cache usando a VRAM livre que sobra apos contexto + monitor."""
+    """Calcula orcamento seguro para ClassLRU MoE Cache usando a VRAM livre que sobra apos modelo + camadas fixas + KV + monitor."""
     if not gpu.detected or n_cpu_moe <= 0 or gpu.backend != "cuda":
         # ClassLRU (--moe-cache-mib) e uma feature CUDA do ik_llama.cpp
         return 0
     # Medido real na 1660 Super: 2016 MiB modelo + 493 MiB compute + ~125 MiB runtime = ~2.57 GiB
     # Reserva +0.10 GiB extras em ctx >= 128k para pico de workspace no prefill longo (medido em 66k!)
     base_model_gb = 2.70 if ctx_size >= 131072 else 2.60
+    static_moe_gb = estimate_static_moe_gb(n_cpu_moe, backbone_gb)
     kv_gb = estimate_kv_cache_gb(ctx_size, gpu.vram_gb, kv_profile=kv_profile)
     monitor_margin_gb = (DISPLAY_HEADROOM_GB + 0.45) if safe_vram else (DISPLAY_HEADROOM_GB + 0.15)
-    spare_gb = gpu.vram_free_gb - (base_model_gb + kv_gb + monitor_margin_gb)
+    spare_gb = gpu.vram_free_gb - (base_model_gb + static_moe_gb + kv_gb + monitor_margin_gb)
     if spare_gb < 0.35:
         return 0
     # Arredonda para baixo em multiplos de 128 MiB (limite seguro p/ nao encostar no monitor)
@@ -368,6 +465,7 @@ def compute_safe_budget(
     backbone_gb: float = 21.5,
     ctx_hint: int = 0,
     qwen4: bool = True,
+    prefer_classlru: bool = True,
 ) -> Dict[str, object]:
     """Calcula distribuicao segura usando VRAM LIVRE real (preservando saida de video)."""
     if not qwen4:
@@ -395,6 +493,14 @@ def compute_safe_budget(
             "profile": "High-VRAM: backbone inteiro na GPU; Engram fora da VRAM",
         }
     if usable_vram >= 13.5:
+        if prefer_classlru:
+            return {
+                "ngl": 99,
+                "n_cpu_moe": QWEN4_TOTAL_LAYERS,
+                "ctx_size": 65536 if safe_vram else 131072,
+                "usable_vram_gb": usable_vram,
+                "profile": "Mid-High VRAM (~16 GB): atencao + ClassLRU dinamico (40 camadas) + folga p/ video",
+            }
         return {
             "ngl": 99,
             "n_cpu_moe": 20 if safe_vram else 16,
@@ -403,6 +509,14 @@ def compute_safe_budget(
             "profile": "Mid-High VRAM (~16 GB): metade+ dos experts na GPU + folga p/ video",
         }
     if usable_vram >= 9.5:
+        if prefer_classlru:
+            return {
+                "ngl": 99,
+                "n_cpu_moe": QWEN4_TOTAL_LAYERS,
+                "ctx_size": 65536 if safe_vram else 131072,
+                "usable_vram_gb": usable_vram,
+                "profile": "Mid VRAM (~12 GB): atencao + ClassLRU dinamico (40 camadas) + folga p/ video",
+            }
         return {
             "ngl": 99,
             "n_cpu_moe": 30 if safe_vram else 26,
@@ -411,6 +525,14 @@ def compute_safe_budget(
             "profile": "Mid VRAM (~12 GB): atencao + bloco de experts na GPU + folga p/ video",
         }
     if usable_vram >= 6.0:
+        if prefer_classlru:
+            return {
+                "ngl": 99,
+                "n_cpu_moe": QWEN4_TOTAL_LAYERS,
+                "ctx_size": 32768 if safe_vram else 65536,
+                "usable_vram_gb": usable_vram,
+                "profile": "Compact VRAM (~8 GB): atencao/DeltaNet + ClassLRU dinamico (40 camadas); experts na RAM",
+            }
         return {
             "ngl": 99,
             "n_cpu_moe": 36 if safe_vram else 34,
@@ -441,6 +563,8 @@ def check_guardrails(
     extra_args: List[str],
     allow_unsafe: bool,
     qwen4: bool = True,
+    n_cpu_moe: int = QWEN4_TOTAL_LAYERS,
+    backbone_gb: float = 21.5,
 ) -> Tuple[List[str], List[str]]:
     """Retorna (warnings, blocking_errors)."""
     warnings: List[str] = []
@@ -480,14 +604,16 @@ def check_guardrails(
             "feche abas/apps com aceleracao GPU ou use --safe-vram."
         )
 
-    if qwen4 and gpu.backend == "cuda" and gpu.vram_gb <= 8.5:
+    if qwen4 and gpu.backend == "cuda":
         est_kv = estimate_kv_cache_gb(ctx_size, gpu.vram_gb, kv_profile=kv_profile, backend=gpu.backend)
-        est_left = gpu.vram_free_gb - (2.60 + est_kv)
+        static_moe_gb = estimate_static_moe_gb(n_cpu_moe, backbone_gb)
+        est_left = gpu.vram_free_gb - (2.60 + static_moe_gb + est_kv)
         if est_left < 0.60:
+            extra_static = f" + {static_moe_gb:.2f} GB experts fixos" if static_moe_gb > 0 else ""
             warnings.append(
-                f"Contexto ({ctx_size:,}) com KV '{kv_profile}' (~{est_kv:.2f} GB) deixa apenas "
+                f"Contexto ({ctx_size:,}) com KV '{kv_profile}' (~{est_kv:.2f} GB{extra_static}) deixa apenas "
                 f"~{max(0.0, est_left):.2f} GB livres na VRAM para monitor/browser. "
-                "Use --kv-profile iq4_nl (ou auto) ou reduza --ctx."
+                "Use --kv-profile iq4_nl (ou auto), aumente --ncmoe ou reduza --ctx."
             )
 
     # 4. Verifica tamanho do arquivo de modelo vs RAM disponivel (quando arquivo existe)
@@ -537,6 +663,7 @@ def build_command(
     qwen4: bool = True,
     cyber_mode: str = "off",
     cyber_lora_path: Optional[Path] = None,
+    moe_cache_cpu_share: str = "auto",
 ) -> Tuple[List[str], List[Tuple[str, str]]]:
     """Monta comando seguro + lista explicativa (flag, motivo)."""
     # Quando o binario ainda nao existe (dry-run), usa conjunto padrao do engine alvo
@@ -725,18 +852,21 @@ def build_command(
                 )
             )
 
-    # Descoberta Roofline: ClassLRU MoE VRAM Cache + cpu-share 0.92 (+70% a +80% no decode sem entupir PCIe 3.0!)
+    # Descoberta Roofline: ClassLRU MoE VRAM Cache + cpu-share adaptativo por geracao PCIe
     already_cache = any(f == "--moe-cache-mib" for f in extra_args)
     if qwen4 and (not already_cache) and moe_cache_mib > 0 and has_flag("--moe-cache-mib"):
+        eff_cpu_share = resolve_moe_cache_cpu_share(gpu, moe_cache_cpu_share)
+        pcie_gen = int(getattr(gpu, "pcie_gen", 0) or 0)
+        pcie_label = f"PCIe {pcie_gen}.0" if pcie_gen > 0 else "PCIe"
         cmd.extend(["--moe-cache-mib", str(moe_cache_mib)])
         if has_flag("--moe-cache-policy"):
             cmd.extend(["--moe-cache-policy", "classlru"])
         if has_flag("--moe-cache-cpu-share"):
-            cmd.extend(["--moe-cache-cpu-share", MOE_CACHE_CPU_SHARE])
+            cmd.extend(["--moe-cache-cpu-share", eff_cpu_share])
         explanations.append(
             (
-                f"--moe-cache-mib {moe_cache_mib} (classlru, cs={MOE_CACHE_CPU_SHARE})",
-                "TURBO ROOFLINE: mantem experts mais quentes na GDDR6 (336 GB/s) sem saturar PCIe 3.0.",
+                f"--moe-cache-mib {moe_cache_mib} (classlru, cs={eff_cpu_share})",
+                f"TURBO ROOFLINE: mantem experts mais quentes na GDDR6 (~{gpu.est_bandwidth_gbs:.0f} GB/s) sem saturar {pcie_label}.",
             )
         )
 
@@ -794,6 +924,12 @@ def main() -> int:
     parser.add_argument("--safe-vram", action="store_true", help="Modo ultra-conservador de VRAM (evita OOM em uso paralelo)")
     parser.add_argument("--kv-profile", choices=list(KV_PROFILE_CHOICES) + [""], default="", help="Perfil de quantizacao do KV+indexer (vazio = perfil salvo ou auto)")
     parser.add_argument("--moe-cache-mib", type=int, default=-1, help="-1 = automatico (usa VRAM sobrando apos ctx+monitor); 0 = desativado")
+    parser.add_argument(
+        "--moe-cache-cpu-share",
+        type=_parse_cpu_share_arg,
+        default="auto",
+        help="Fracao dos misses do ClassLRU executada na CPU ('auto' adapta por PCIe gen, ou 0.00..1.00)",
+    )
     parser.add_argument("--ram-headroom", type=float, default=-1.0, help="Folga minima de RAM livre (GiB; padrao: perfil ou 6.0)")
     parser.add_argument("--no-cgroup", action="store_true", help="Desativa teto rigido via systemd-run cgroup v2")
     parser.add_argument(
@@ -836,7 +972,11 @@ def main() -> int:
         from setup_wizard import ask_choice, build_ctx_options  # noqa: E402
         print("\n[Configuracao inicial rapida] Qual contexto padrao voce quer salvar?")
         ctx_opts, rec_idx = build_ctx_options(
-            gpu.vram_free_gb, gpu.detected, backend=gpu.backend, ram_total_gb=mem.ram_total_gb
+            gpu.vram_free_gb,
+            gpu.detected,
+            backend=gpu.backend,
+            ram_total_gb=mem.ram_total_gb,
+            vram_total_gb=gpu.vram_gb,
         )
         chosen_ctx = int(ask_choice("Contexto padrao", ctx_opts, default_idx=rec_idx))
         saved_profile["recommended_ctx"] = chosen_ctx
@@ -867,7 +1007,13 @@ def main() -> int:
     # Em modelos genericos (nao-Qwen4), nao herda o 128k/256k salvo do Qwen4 (DeltaNet) sem --ctx explicito
     requested_ctx = args.ctx if args.ctx > 0 else (saved_ctx if qwen4 else 0)
     budget = compute_safe_budget(
-        gpu, mem, args.safe_vram, backbone_gb=backbone_gb, ctx_hint=requested_ctx, qwen4=qwen4
+        gpu,
+        mem,
+        args.safe_vram,
+        backbone_gb=backbone_gb,
+        ctx_hint=requested_ctx,
+        qwen4=qwen4,
+        prefer_classlru=(engine_kind == "ik_llama.cpp"),
     )
     ngl = args.ngl if args.ngl >= 0 else int(budget["ngl"])
     n_cpu_moe = args.ncmoe if args.ncmoe >= 0 else int(budget["n_cpu_moe"])
@@ -884,8 +1030,22 @@ def main() -> int:
     kv_profile = args.kv_profile if args.kv_profile else saved_kv_profile
 
     warnings, errors = check_guardrails(
-        gpu, mem, storage, model_path, ctx_size, kv_profile, extra_list, args.allow_unsafe, qwen4=qwen4
+        gpu,
+        mem,
+        storage,
+        model_path,
+        ctx_size,
+        kv_profile,
+        extra_list,
+        args.allow_unsafe,
+        qwen4=qwen4,
+        n_cpu_moe=n_cpu_moe,
+        backbone_gb=backbone_gb,
     )
+    if engine_kind == "ik_llama.cpp":
+        arch_warn = check_cuda_arch_mismatch(gpu, Path("third_party/ik_llama.cpp"))
+        if arch_warn:
+            warnings.append(arch_warn)
 
     cyber_lora_path = Path(args.cyber_lora) if args.cyber_lora else CYBER_LORA_DEFAULT_PATH
     effective_cyber_mode = args.cyber_mode
@@ -931,7 +1091,9 @@ def main() -> int:
     elif saved_cache_mode == "off":
         moe_cache_mib = 0
     else:
-        moe_cache_mib = compute_auto_moe_cache_mib(gpu, ctx_size, n_cpu_moe, args.safe_vram, kv_profile=kv_profile)
+        moe_cache_mib = compute_auto_moe_cache_mib(
+            gpu, ctx_size, n_cpu_moe, args.safe_vram, kv_profile=kv_profile, backbone_gb=backbone_gb
+        )
 
     binary_display = binary or (
         f"third_party/{engine_kind}/build/bin/{'llama-server' if args.mode == 'server' else 'llama-cli'}"
@@ -956,6 +1118,7 @@ def main() -> int:
         qwen4=qwen4,
         cyber_mode=effective_cyber_mode,
         cyber_lora_path=cyber_lora_path if effective_cyber_mode != "off" else None,
+        moe_cache_cpu_share=args.moe_cache_cpu_share,
     )
 
     print("=" * 76)

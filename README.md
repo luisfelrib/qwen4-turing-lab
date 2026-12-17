@@ -1,6 +1,6 @@
 # qwen4-turing-lab
 
-**Run a 56B-parameter MoE model (`Qwen4-35B-A3B` + `20.5B Engram`) at up to 41.8 tok/s (and up to 256K context) on a 6 GB GTX 1660 SUPER + 32 GB RAM + NVMe — with auto-budgeted ClassLRU VRAM expert caching, kernel-level OOM protection, Turing SM 7.5 patches, and a zero-dependency terminal TUI.**
+**Run a 56B-parameter MoE model (`Qwen4-35B-A3B` + `20.5B Engram`) at up to 41.8 tok/s on a 6 GB GTX 1660 SUPER or up to 56.0 tok/s (and 256K pure Q8_0 context at 52.0 tok/s) on a 12 GB RTX 3060 — with transparent multi-GPU ClassLRU VRAM caching, kernel-level OOM protection, auto CUDA arch rebuilds, and a zero-dependency terminal TUI.**
 
 ---
 
@@ -34,9 +34,10 @@ Need disk space? `make list-models` shows what is downloaded, and `make clean-mo
 
 ## Latest Updates
 
-- **Optional Cybersec Mode (`make download-cyber-lora`, Glass Panel & Tray Hot-Toggle)** — toggle [Qwen4-35B-A3B-Cyber](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF) ON/OFF live (<100 ms) via a verified **71 MB LoRA** (+0.93 MiB VRAM, defaults to OFF at full speed; ~19 tok/s & 8/8 quality when ON), validated by a deterministic A/B suite (`make quality-cyber`) · [docs/CYBERSEC_MODE.md](docs/CYBERSEC_MODE.md)
-- **Ubuntu/GNOME Glass Control Center & OpenCode Ready (`make tray`, `make server`)** — native top-bar ON/OFF widget with Gemini-style hover glow, live VRAM/RAM bars, 1-click mode switching (32K–256K), and verified multi-turn `tool_calls` for OpenCode · [opencode.example.json](opencode.example.json)
-- **KV `IQ4_NL` + QSA Indexer `Q8_0` (`-ictk q8_0`)** — 128K + ClassLRU (**37.9–39.3 tok/s**), **256K in 6 GB VRAM (31.5 tok/s)**, 6/6 pass at 66.1K tokens (`make big-ctx` / `make quality-long`) · [docs/KV_CACHE_EXPLORATION.md](docs/KV_CACHE_EXPLORATION.md)
+- **Transparent Dual-GPU Support (`6 GB Turing SM 7.5` + `12 GB Ampere SM 8.6` + `make rebuild`)** — auto-detects GPU VRAM, `CUDA_ARCH`, and PCIe Gen, applies **ClassLRU-first** budgeting across all 40 MoE layers with zero OOM, and unlocks **54.6–56.0 tok/s** decode (`32K–64K F16` / `128K Q8_0`), **52.0 tok/s at 256K pure `Q8_0`**, **277 tok/s 66K prefill**, **8/8 short + 6/6 @ 66.1K quality** on an RTX 3060 12 GB while preserving 100% of the GTX 1660 SUPER 6 GB tuning · [docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)
+- **Optional Cybersec Mode (`make download-cyber-lora`, Glass Panel & Tray Hot-Toggle)** — toggle [Qwen4-35B-A3B-Cyber](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF) ON/OFF live (<100 ms) via a verified **71 MB LoRA** (+0.93 MiB VRAM, defaults to OFF at full speed; ~19 tok/s on 1660S / ~23 tok/s on RTX 3060 when ON), validated by a deterministic A/B suite (`make quality-cyber`) · [docs/CYBERSEC_MODE.md](docs/CYBERSEC_MODE.md)
+- **Ubuntu/GNOME Glass Control Center & OpenCode Ready (`make tray`, `make server`)** — native top-bar ON/OFF widget with Gemini-style hover glow, live VRAM/RAM bars, 1-click GPU-aware presets (32K–256K), and verified multi-turn `tool_calls` for OpenCode · [opencode.example.json](opencode.example.json)
+- **KV `IQ4_NL` + QSA Indexer `Q8_0` (`-ictk q8_0`)** — 128K + ClassLRU (**37.9–39.3 tok/s** on 6 GB), **256K in 6 GB VRAM (31.5 tok/s)**, **256K pure `Q8_0` in 12 GB VRAM (52.0 tok/s)**, 6/6 pass at 66.1K tokens (`make big-ctx` / `make quality-long`) · [docs/KV_CACHE_EXPLORATION.md](docs/KV_CACHE_EXPLORATION.md)
 
 ---
 
@@ -98,45 +99,44 @@ Want to adapt this setup to your own GPU (4 GB–24 GB+), Apple Silicon, or CPU-
 
 ---
 
-## Real Benchmarks (`ik_llama.cpp` SM 7.5 + Roofline ClassLRU Discovery)
+## Real Benchmarks (`ik_llama.cpp` Dual-GPU: Turing SM 7.5 vs. Ampere SM 8.6)
 
-Measured on a consumer desktop (**NVIDIA GTX 1660 SUPER 6 GB VRAM driving a desktop display + AMD Ryzen 5 5600X + 32 GB DDR4 + NVMe**), running **`unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS` + `Engram IQ4_NL`)**:
+Measured on the exact same host (**AMD Ryzen 5 5600X + 32 GB DDR4 + B550M DS3H + NVMe**, driving a live desktop display), running **`unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS` + `Engram IQ4_NL`)** across two consumer GPUs:
 
-### A. Context Scaling vs. Display Headroom (`--n-cpu-moe 40`, `-dple -dexp -fa on`)
+### Tier 1A — GTX 1660 SUPER 6 GB (SM 7.5, PCIe 3.0, 336 GB/s)
 
-| Context | KV Cache | Prefill | Decode | Peak VRAM | Free VRAM (Display) | Quality (`eval/prompts.json`) |
-| :---: | :---: | ---: | ---: | ---: | ---: | :---: |
-| **32K** | F16 | — | 23.97 tok/s *(e2e)* | 3.54 GB | **~2.07 GB** | **8/8 (100%)** |
-| **64K** | `Q8_0` | — | ~31 tok/s | 3.67 GB | **~1.94 GB** | — |
-| **128K** | `Q8_0` | **186.50 tok/s** *(4.2K prompt)* | **31.88 tok/s** *(short)* / **29.96 tok/s** *(4.2K)* | 4.56 GB | **~1.00 GB** *(with browser open)* | — |
-| 192K | `Q8_0` | — | — | 5.40 GB | 0.22 GB *(tight)* | — |
+| Context & KV (auto) | ClassLRU (`cs=0.92`) | Prefill | **Decode** | Peak VRAM | Free VRAM (Display) | Quality |
+| :--- | :---: | ---: | ---: | ---: | ---: | :---: |
+| **32K** `F16` + `-ictk q8_0` | `1536–2048 MiB` | `92.2 tok/s` | **39.4–41.8 tok/s** | `~4.6–4.9 GB` | `~1.0–1.4 GB` | **8/8 (100%)** |
+| **128K** `IQ4_NL` + `-ictk q8_0` | `1024–1280 MiB` | `122.8 tok/s` | **37.9–39.3 tok/s** | `4.75–5.00 GB` | `~0.9–1.1 GB` | **6/6 @ 66.1K** |
+| **256K** `IQ4_NL` + `-ictk q8_0` | `0 MiB` | `122.6 tok/s` | **31.55 tok/s** | `4.77 GB` | `~1.1 GB` | — |
 
-### B. ClassLRU VRAM Expert Cache Breakthrough (Fair Warm 512-Token Run)
+*(Baseline without ClassLRU: `23.24 tok/s` warm 512-tok / `31.41 tok/s` short; naive `cpu-share 0.00`: `29.15 tok/s` with `82.2 GB` PCIe 3.0 uploads; `cpu-share 0.92`: `41.81 tok/s`, **+79.9%**, `8.9 GB` uploads.)*
 
-Using spare GDDR6 VRAM (`336 GB/s`) as a dynamic ClassLRU cache for hot MoE experts across all 40 layers — paired with **`--moe-cache-cpu-share 0.92`** so misses stay on DDR4 (`24.4 GB/s`) instead of choking PCIe 3.0 (`~12 GB/s`):
+### Tier 1B — RTX 3060 12 GB (SM 8.6, PCIe 4.0 x16, 360 GB/s, Tensor Cores)
 
-| Configuration (512 tokens, warm) | VRAM Hit-Rate | Prefill | **Decode** | **Speedup** | PCIe Uploads |
-| :--- | :---: | ---: | ---: | :---: | ---: |
-| `nocache` (`--moe-cache-mib 0`) | `0.0%` | `65.97 tok/s` | `23.24 tok/s` | baseline | `0 GB` |
-| `classlru 2048 MiB`, `cpu-share 0.00` *(naive)* | `70.48%` | `91.66 tok/s` | `29.15 tok/s` | +25.4% | `82.2 GB` *(PCIe bottleneck)* |
-| **`classlru 1536 MiB`, `cpu-share 0.92`** | **`62.30%`** | **`92.50 tok/s`** | **`39.41 tok/s`** | **+69.6%** | `9.9 GB` |
-| **`classlru 2048 MiB`, `cpu-share 0.92`** | **`69.02%`** | **`92.17 tok/s`** | **`41.81 tok/s`** | **+79.9%** | `8.9 GB` |
+| Configuration (`TG=512`, warm, `--n-cpu-moe 40`) | ClassLRU (`cs=0.92`) | Prefill | **Decode** | Peak VRAM | Free VRAM (Display) | Quality |
+| :--- | :---: | ---: | ---: | ---: | ---: | :---: |
+| `nocache` (`32K F16`, `--moe-cache-mib 0`) | `0 MiB` | `134.3 tok/s` | `33.85 tok/s` | `3,765 MiB` | `~8.3 GB` | — |
+| Static split (`32K F16`, `--ncmoe 26`, no LRU) | `0 MiB` | `132.9 tok/s` | `41.92 tok/s` | `9,568 MiB` | `~2.6 GB` | — |
+| **`32K` `F16` pure** *(auto, 3-rep `cs=0.92` peak)* | **`6912 MiB`** | **`135.3 tok/s`** | **`54.55–55.98 tok/s`** | `10,791 MiB` | **`~1.46 GB`** | — |
+| **`64K` `F16` pure** *(auto)* | **`6144 MiB`** | **`134.7 tok/s`** | **`54.41 tok/s`** | `10,806 MiB` | **`~1.45 GB`** | — |
+| **`128K` `Q8_0` + `-ictk q8_0`** *(auto sweet spot)* | **`6144 MiB`** | **`131.3 tok/s`** *(277 @ 66K!)* | **`52.15–55.34 tok/s`** *(46.8 @ 66K)* | `11,000 MiB` *(11,126 @ 66K)* | **`~1.14–1.26 GB`** | **8/8 + 6/6 @ 66.1K** |
+| **`256K` `Q8_0` + `-ictk q8_0`** *(auto ultra-long)* | **`4480 MiB`** | **`131.9 tok/s`** | **`52.04 tok/s`** *(+65% vs 1660S)* | `11,001 MiB` | **`~1.26 GB`** | — |
+| `256K` `IQ4_NL` + `-ictk q8_0` *(optional)* | `5760 MiB` | `126.6 tok/s` | `54.19 tok/s` | `10,935 MiB` | `~1.32 GB` | — |
 
-> **Auto-enabled in `make cli` / `make web` / `make full`:** [scripts/run_safe.py](scripts/run_safe.py) automatically calculates spare VRAM after your chosen context + display headroom and enables `--moe-cache-mib <auto> --moe-cache-policy classlru --moe-cache-cpu-share 0.92`.
+> **Auto-enabled in `make cli` / `make web` / `make full`:** [scripts/run_safe.py](scripts/run_safe.py) automatically uses **ClassLRU-first (`--n-cpu-moe 40`)**, picks the validated KV precision (`IQ4_NL` on `<= 8.5 GB` vs. `F16`/`Q8_0` on `12 GB+`), and budgets `--moe-cache-mib <auto> --moe-cache-policy classlru --moe-cache-cpu-share 0.92` from live free VRAM while preserving display headroom.
 
-### The 6 GB VRAM Budget: Speed + Thinking vs. Long Context
-
-On a 6 GB GPU driving a desktop monitor (`~5.4 GB` usable free VRAM), the math is dead simple:
+### Side-by-Side VRAM Budget: 6 GB vs. 12 GB
 
 ```text
-~5.40 GB free VRAM
- ├─ ~2.85 GB  Fixed model core (30× DeltaNet + 10× QSA + shared experts + compute)
- ├─ ~1.00 GB  Display & browser headroom (never freeze your desktop)
- └─ ~1.55 GB  YOUR FLEXIBLE BUDGET — spend it on speed OR context:
-      ├─ Turbo + Thinking (16K–32K):  puts ~0.7–1.5 GB into ClassLRU -> ~36–42 tok/s
-      │                               (fast enough to keep <think> mode ON comfortably!)
-      └─ Long Context (64K–128K Q8):  puts ~0.9–1.8 GB into KV cache -> ~30–35 tok/s
-                                      (paste huge files/logs, switch modes anytime via /config)
+GTX 1660 SUPER (6 GB -> ~5.40 GB free)        RTX 3060 (12 GB -> ~11.30 GB free)
+ ├─ ~2.70 GB  Model core + compute             ├─ ~2.70 GB  Model core + compute
+ ├─ ~1.00 GB  Display & browser headroom       ├─ ~1.00 GB  Display & browser headroom
+ └─ ~1.70 GB  Flexible budget:                 └─ ~7.60 GB  Flexible budget:
+      ├─ 32K F16+i8: ~1.0G LRU (~40 tok/s)          ├─ 32K–64K F16: 6.0–6.8G LRU (~54.5–56 tok/s)
+      ├─ 128K IQ4+i8: ~0.9G LRU (~38–39 tok/s)      ├─ 128K Q8+i8:  6.0G LRU (~52–55 tok/s, 6/6 @ 66K)
+      └─ 256K IQ4+i8: 0G LRU (~31.5 tok/s)          └─ 256K Q8+i8:  4.4G LRU (~52.0 tok/s!)
 ```
 
 ### Why We Didn't Build a Custom C/CUDA Engine From Scratch (Phase 2 Verdict)
@@ -219,7 +219,7 @@ make quality-cyber         # deterministic A/B golden test (OFF vs ON + strict J
 ```
 
 - **Instant hot-toggle (defaults to OFF):** enable **Cybersec Mode** before starting or toggle it live (<100 ms via `POST /lora-adapters`) from the **Glass Control Center** or **top-bar tray menu**.
-- **Honest speed tradeoff:** OFF keeps full ClassLRU speed (**~34–40 tok/s**, +0.93 MiB VRAM standby); ON runs at **~19 tok/s** with **8/8 (100%)** on `make quality`. Want full ~38–40 tok/s permanently in Cyber mode? You can also grab the standalone ~30 GB merged GGUF (`make download REPO=sergiogmn/Qwen4-35B-A3B-Cyber-GGUF FILE=Qwen4-35B-A3B-Cyber-IQ4_XS.gguf`). Full details & A/B benchmarks: [docs/CYBERSEC_MODE.md](docs/CYBERSEC_MODE.md).
+- **Honest speed tradeoff:** OFF keeps full ClassLRU speed (**~34–40 tok/s** on 1660S / **~53.4 tok/s** on RTX 3060, +0.93 MiB VRAM standby); ON runs at **~19 tok/s** (1660S) / **~22.9 tok/s** (RTX 3060) with **8/8 (100%)** quality and **3/3 A/B + JSON sanity PASS**. Want full speed permanently in Cyber mode? You can also grab the standalone ~30 GB merged GGUF (`make download REPO=sergiogmn/Qwen4-35B-A3B-Cyber-GGUF FILE=Qwen4-35B-A3B-Cyber-IQ4_XS.gguf`). Full details & A/B benchmarks: [docs/CYBERSEC_MODE.md](docs/CYBERSEC_MODE.md).
 
 ---
 
@@ -280,7 +280,8 @@ make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
 
 | Command | Description |
 | :--- | :--- |
-| `make setup` *(alias `make install`)* | Interactive TUI wizard: checks hardware & `apt`/`brew` deps, picks quant/context/RAM headroom, compiles `ik_llama.cpp` (+ SM 7.5 patch) on Linux or `llama.cpp` with Metal on macOS, and downloads GGUF shards. |
+| `make setup` *(alias `make install`)* | Interactive TUI wizard: checks hardware & `apt`/`brew` deps, picks quant/context/RAM headroom, compiles `ik_llama.cpp` (+ SM 7.5 guard patch) on Linux or `llama.cpp` with Metal on macOS, and downloads GGUF shards. |
+| `make rebuild` | Recompiles `ik_llama.cpp` / `llama.cpp` cleanly for your current GPU architecture (e.g., swapping `SM 75` → `SM 86`) without touching models or saved preferences. |
 | `make config` | Quick interactive config switcher (quant, context, RAM headroom) without rebuilding. |
 | `make cli` *(alias `make chat`)* | Pure-stdlib terminal chat TUI with live `tok/s`, context `%`, VRAM, RAM, `LLM mmap`, and live `/config` tabbed panel. |
 | `make big-ctx` / `make fast-ctx` | One-command chat shortcuts: **256K** in VRAM (`iq4_nl + -ictk q8_0`, ~31.5 tok/s) or **32K** with max ClassLRU (~40–41 tok/s). |
@@ -346,7 +347,8 @@ qwen4-turing-lab/
 - [x] **Phase 2:** Bare-metal SM 7.5 roofline PoC (`make roofline`), empirical verdict on custom C/CUDA vs. ARM NPUs ([docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)), and auto-budgeted **ClassLRU VRAM Expert Cache (`cpu-share 0.92`)** unlocking **41.81 tok/s (+79.9%)**
 - [x] **Phase 3 (KV & QSA Indexer):** Auto `iq4_nl` KV + `-ictk q8_0` indexer ([docs/KV_CACHE_EXPLORATION.md](docs/KV_CACHE_EXPLORATION.md)) — cuts 128K KV from **1827 → 997 MiB**, re-enabling ClassLRU at 128K (**37.9–39.3 tok/s**), unlocking **256K in 6 GB VRAM (31.5 tok/s)**, validated **6/6 (100%)** at **66.1K tokens** (`make quality-long`)
 - [x] **Cross-platform & Generic GGUFs:** macOS Apple Silicon support (mainline `llama.cpp` + Metal, unified-memory budgeting, SSD Engram via `--load-mode mmap --lazy-mode on`), generic GGUF launcher (`make download REPO=... FILE=...`), and `make list-models` / `make clean-models`
-- [ ] **Future Experiments:** Async NVMe Engram prefetch (`io_uring`) & speculative drafting (`DFlash2` / MTP head) evaluation on Turing SM 7.5
+- [x] **Dual-GPU Ampere SM 8.6 & PCIe 4.0 Calibration:** Transparent ClassLRU-first VRAM budgeting (6 GB–16 GB), `make rebuild` + `.built_cuda_arch` mismatch detection, empirical RTX 3060 12 GB validation (**54.6–56.0 tok/s** decode, **52.0 tok/s at 256K pure `Q8_0`**, **277 tok/s 66K prefill**, **8/8 + 6/6 @ 66.1K** quality)
+- [ ] **Future Experiments:** Async NVMe Engram prefetch (`io_uring`) & speculative drafting (`DFlash2` / MTP head) evaluation
 
 ---
 

@@ -62,6 +62,22 @@ Em vez de expor micro-configuracoes de KV sujeitas a combinacoes quebradas, [scr
 | **128K** | `iq4_nl/iq4_nl` + `-ictk q8_0` | **768 MiB** | **Sweet spot** (~37–39 tok/s + 128K) |
 | **256K** | `iq4_nl/iq4_nl` + `-ictk q8_0` | `0 MiB` | Contexto gigante na VRAM (~31.5 tok/s) |
 
+---
+
+## 5. Escalando para 12 GB VRAM (RTX 3060, SM 8.6, PCIe 4.0)
+
+Com **12 GB de VRAM** (`> 8.5 GB`), [scripts/run_safe.py](../scripts/run_safe.py) remove a necessidade de comprimir o KV em 4-bit: **`32K` e `64K` rodam em `F16` puro** e **`128K` e `256K` rodam em `Q8_0` + `-ictk q8_0`**, ainda deixando **4.4–6.8 GB de VRAM livres para ClassLRU** across all 40 camadas (`--n-cpu-moe 40`, `cpu-share 0.92`):
+
+| Configuracao (RTX 3060 12 GB, `TG=512`) | CTX | ClassLRU | Prefill | Decode | Pico VRAM | Qualidade |
+| :--- | :---: | :---: | ---: | ---: | ---: | :---: |
+| **`f16` puro** *(auto)* | **32K** | `6912 MiB` | `134.4 tok/s` | **54.55–55.98 tok/s** | `10,791 MiB` | — |
+| **`f16` puro** *(auto)* | **64K** | `6144 MiB` | `134.7 tok/s` | **54.41 tok/s** | `10,806 MiB` | — |
+| **`q8_0/q8_0` + `-ictk q8_0`** *(auto)* | **128K** | `6144 MiB` | `131.3 tok/s` *(277 @ 66K)* | **52.15–55.34 tok/s** *(46.8 @ 66K)* | `11,000 MiB` *(11,126 @ 66K)* | **8/8 + 6/6 @ 66.1K** |
+| **`q8_0/q8_0` + `-ictk q8_0`** *(auto)* | **256K** | `4480 MiB` | `131.9 tok/s` | **52.04 tok/s** | `11,001 MiB` | — |
+| `iq4_nl/iq4_nl` + `-ictk q8_0` *(opcional)* | 256K | `5760 MiB` | `126.6 tok/s` | 54.19 tok/s | `10,935 MiB` | — |
+
+Em 256K na RTX 3060, trocar `Q8_0` por `IQ4_NL` ganha apenas `+4.1%` no decode (`52.04 → 54.19 tok/s`), por isso o perfil automatico mantem **`Q8_0` puro** em `128K` e `256K` com **>1.1 GB livres** pro monitor mesmo durante o prefill de **66.1K tokens** (`11,126 MiB` de pico real).
+
 ### Atalhos no dia a dia
 - `make cli` — sobe com o contexto padrao salvo no `make config` / `/config`
 - `make big-ctx` — sobe direto em **256K** no melhor combo validado (sem alterar o padrao salvo)

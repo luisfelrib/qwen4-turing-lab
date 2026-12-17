@@ -48,13 +48,193 @@ AUTOSTART_DESKTOP = Path.home() / ".config" / "autostart" / "qwen4-turing-lab-tr
 APP_MENU_DESKTOP = Path.home() / ".local" / "share" / "applications" / "qwen4-turing-lab-tray.desktop"
 OPENCODE_CONFIG = Path.home() / ".config" / "opencode" / "opencode.json"
 
-# (ctx_tokens, key_prefix, speed_tag)
+# (ctx_tokens, key_prefix, speed_tag) — fallback se deteccao de GPU nao estiver disponivel
 CTX_PRESETS: List[Tuple[int, str, str]] = [
     (32768, "ctx_32k", "~40 tok/s"),
     (65536, "ctx_64k", "~39 tok/s"),
     (131072, "ctx_128k", "~38 tok/s"),
     (262144, "ctx_256k", "~31.5 tok/s"),
 ]
+
+# Velocidades medidas reais no laboratorio por GPU (Qwen4-35B-A3B UD-IQ4_XS, ClassLRU auto, cs=0.92).
+# Apenas GPUs efetivamente benchmarkadas entram aqui; outras GPUs exibem o orcamento real de KV + ClassLRU.
+BENCHMARKED_GPU_SPEEDS: List[Tuple[str, float, float, Dict[int, str]]] = [
+    (
+        "rtx 3060",
+        10.0,
+        14.0,
+        {
+            32768: "~55 tok/s",
+            65536: "~54 tok/s",
+            131072: "~53 tok/s",
+            262144: "~52 tok/s",
+        },
+    ),
+    (
+        "1660 super",
+        5.0,
+        7.0,
+        {
+            32768: "~40 tok/s",
+            65536: "~39 tok/s",
+            131072: "~38 tok/s",
+            262144: "~31.5 tok/s",
+        },
+    ),
+]
+
+
+def lookup_benchmarked_speeds(gpu: Any) -> Optional[Dict[int, str]]:
+    """Retorna mapa {ctx: '~XX tok/s'} se a GPU ativa tiver benchmarks reais registrados no lab."""
+    if gpu is None or not getattr(gpu, "detected", False) or getattr(gpu, "backend", "") != "cuda":
+        return None
+    name_low = str(getattr(gpu, "name", "") or "").lower()
+    vram = float(getattr(gpu, "vram_gb", 0.0) or 0.0)
+    for pattern, min_vram, max_vram, speeds in BENCHMARKED_GPU_SPEEDS:
+        if pattern in name_low and min_vram <= vram <= max_vram:
+            return speeds
+    return None
+
+
+# Velocidades medidas do Cybersec LoRA (OFF -> ON via `make quality-cyber`) por GPU benchmarkada.
+BENCHMARKED_CYBER_SPEEDS: List[Tuple[str, float, float, str, str]] = [
+    ("rtx 3060", 10.0, 14.0, "~23 tok/s", "~53"),
+    ("1660 super", 5.0, 7.0, "~19 tok/s", "~36"),
+]
+
+
+def lookup_benchmarked_cyber_speed(gpu: Any) -> Optional[Tuple[str, str]]:
+    """Retorna (on_speed, off_speed) se a GPU ativa tiver A/B real de Cybersec LoRA registrado."""
+    if gpu is None or not getattr(gpu, "detected", False) or getattr(gpu, "backend", "") != "cuda":
+        return None
+    name_low = str(getattr(gpu, "name", "") or "").lower()
+    vram = float(getattr(gpu, "vram_gb", 0.0) or 0.0)
+    for pattern, min_vram, max_vram, on_spd, off_spd in BENCHMARKED_CYBER_SPEEDS:
+        if pattern in name_low and min_vram <= vram <= max_vram:
+            return on_spd, off_spd
+    return None
+
+
+def build_tray_cyber_strings(gpu: Any, lang: str = "en") -> Dict[str, str]:
+    """Gera textos de aviso do Cybersec Mode coerentes com a GPU ativa (sem inventar tok/s)."""
+    is_pt = str(lang).lower().startswith("pt")
+    bench = lookup_benchmarked_cyber_speed(gpu)
+    if bench is not None:
+        on_spd, off_spd = bench
+        if is_pt:
+            return {
+                "cyber_warn_pill": f"⚠ {on_spd}",
+                "cyber_sub_on": f"⚠ Ativo · Velocidade reduzida ({on_spd})",
+                "cyber_tooltip": (
+                    "Modo Cybersec (Qwen4-35B-A3B-Cyber LoRA, 71 MB).\n"
+                    "• Hot-toggle instantaneo ON/OFF com o servidor rodando (ou ative antes de ligar).\n"
+                    "• Sempre inicia em OFF por padrao.\n"
+                    f"⚠ Aviso: reduz a velocidade de geracao ({off_spd} → {on_spd}) enquanto ativo."
+                ),
+                "menu_cyber_off": f"Modo Cybersec · [OFF] (⚠ {on_spd})",
+                "menu_cyber_on": f"Modo Cybersec · [ON] (⚠ {on_spd})",
+                "notif_cyber_on_hot": f"Aplicado ao vivo sem reiniciar. Aviso: {on_spd} enquanto ativo.",
+                "notif_cyber_on_armed": f"Armado para o proximo boot (aviso: {on_spd} enquanto ativo).",
+            }
+        return {
+            "cyber_warn_pill": f"⚠ {on_spd}",
+            "cyber_sub_on": f"⚠ Active · Reduced speed ({on_spd})",
+            "cyber_tooltip": (
+                "Cybersec Mode (Qwen4-35B-A3B-Cyber LoRA, 71 MB).\n"
+                "• Instant hot-toggle ON/OFF while server is running (or enable before start).\n"
+                "• Always defaults to OFF.\n"
+                f"⚠ Warning: lowers decode speed ({off_spd} → {on_spd}) while active."
+            ),
+            "menu_cyber_off": f"Cybersec Mode · [OFF] (⚠ {on_spd})",
+            "menu_cyber_on": f"Cybersec Mode · [ON] (⚠ {on_spd})",
+            "notif_cyber_on_hot": f"Applied live without restart. Warning: {on_spd} while active.",
+            "notif_cyber_on_armed": f"Armed for next start (warning: {on_spd} while active).",
+        }
+    if is_pt:
+        return {
+            "cyber_warn_pill": "⚠ LoRA",
+            "cyber_sub_on": "⚠ Ativo · Velocidade reduzida (LoRA)",
+            "cyber_tooltip": (
+                "Modo Cybersec (Qwen4-35B-A3B-Cyber LoRA, 71 MB).\n"
+                "• Hot-toggle instantaneo ON/OFF com o servidor rodando (ou ative antes de ligar).\n"
+                "• Sempre inicia em OFF por padrao.\n"
+                "⚠ Aviso: reduz a velocidade de geracao enquanto ativo (rode `make quality-cyber` para medir)."
+            ),
+            "menu_cyber_off": "Modo Cybersec · [OFF] (⚠ LoRA)",
+            "menu_cyber_on": "Modo Cybersec · [ON] (⚠ LoRA)",
+            "notif_cyber_on_hot": "Aplicado ao vivo sem reiniciar (velocidade reduzida enquanto ativo).",
+            "notif_cyber_on_armed": "Armado para o proximo boot (velocidade reduzida enquanto ativo).",
+        }
+    return {
+        "cyber_warn_pill": "⚠ LoRA",
+        "cyber_sub_on": "⚠ Active · Reduced LoRA speed",
+        "cyber_tooltip": (
+            "Cybersec Mode (Qwen4-35B-A3B-Cyber LoRA, 71 MB).\n"
+            "• Instant hot-toggle ON/OFF while server is running (or enable before start).\n"
+            "• Always defaults to OFF.\n"
+            "⚠ Warning: lowers decode speed while active (run `make quality-cyber` to measure)."
+        ),
+        "menu_cyber_off": "Cybersec Mode · [OFF] (⚠ LoRA)",
+        "menu_cyber_on": "Cybersec Mode · [ON] (⚠ LoRA)",
+        "notif_cyber_on_hot": "Applied live without restart (reduced decode speed while active).",
+        "notif_cyber_on_armed": "Armed for next start (reduced decode speed while active).",
+    }
+
+
+def classify_gpu_temp(temp_c: Optional[int]) -> str:
+    """Classifica temperatura da GPU em 'cool' (<65C), 'warm' (65-77C), 'hot' (>=78C) ou 'unknown'."""
+    if temp_c is None:
+        return "unknown"
+    if temp_c >= 78:
+        return "hot"
+    if temp_c >= 65:
+        return "warm"
+    return "cool"
+
+
+def build_tray_ctx_presets(gpu: Any, lang: str = "en") -> List[Tuple[int, str, str, str]]:
+    """Retorna [(ctx_val, title, subtitle, badge)] dinamicos para a GPU detectada (pure-Python, testavel sem GTK)."""
+    tr = STRINGS.get("pt" if str(lang).lower().startswith("pt") else "en", STRINGS["en"])
+    if gpu is None or not getattr(gpu, "detected", False) or getattr(gpu, "backend", "") != "cuda":
+        return [(ctx, tr[f"{kp}_title"], tr[f"{kp}_sub"], spd) for ctx, kp, spd in CTX_PRESETS]
+
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
+    from run_safe import QWEN4_TOTAL_LAYERS, compute_auto_moe_cache_mib, resolve_kv_types  # noqa: E402
+
+    is_pt = str(lang).lower().startswith("pt")
+    bench_speeds = lookup_benchmarked_speeds(gpu)
+    presets: List[Tuple[int, str, str, str]] = []
+    # Se o servidor ja estiver ocupando VRAM, projeta VRAM livre limpa (total - 0.65 GB desktop)
+    eff_free = max(float(gpu.vram_free_gb), round(max(0.0, float(gpu.vram_gb) - 0.65), 2))
+    sim_gpu = gpu
+    if eff_free != gpu.vram_free_gb:
+        from dataclasses import replace  # noqa: E402
+
+        sim_gpu = replace(gpu, vram_free_gb=eff_free)
+
+    for ctx_val, key_prefix, _legacy_speed in CTX_PRESETS:
+        title = tr[f"{key_prefix}_title"]
+        ctk, _ctv, _ictk, _ = resolve_kv_types(ctx_val, gpu.vram_gb, kv_profile="auto", backend="cuda", qwen4=True)
+        cache_mib = compute_auto_moe_cache_mib(sim_gpu, ctx_val, QWEN4_TOTAL_LAYERS, False, kv_profile="auto")
+
+        kv_short = "F16" if ctk is None else ("Q8" if ctk == "q8_0" else ("IQ4" if ctk == "iq4_nl" else ctk.upper()))
+        lru_gb = cache_mib / 1024.0
+
+        if bench_speeds and ctx_val in bench_speeds:
+            badge = bench_speeds[ctx_val]
+            if cache_mib > 0:
+                sub = f"{kv_short} · {lru_gb:.1f}G LRU"
+            else:
+                sub = f"{kv_short} inteiro VRAM" if is_pt else f"Full {kv_short} in VRAM"
+        elif cache_mib > 0:
+            sub = f"KV {kv_short} + ClassLRU" if is_pt else f"{kv_short} KV + ClassLRU"
+            badge = f"{kv_short} · {lru_gb:.1f}G LRU"
+        else:
+            sub = f"{kv_short} inteiro VRAM" if is_pt else f"Full {kv_short} in VRAM"
+            badge = f"{kv_short} VRAM"
+        presets.append((ctx_val, title, sub, badge))
+    return presets
 
 STRINGS: Dict[str, Dict[str, str]] = {
     "en": {
@@ -274,19 +454,37 @@ def sync_opencode_context(ctx_size: int, port: int) -> None:
         pass
 
 
-def get_vram_usage_gb() -> Tuple[Optional[float], Optional[float]]:
+def get_gpu_telemetry() -> Tuple[Optional[float], Optional[float], Optional[int]]:
+    """Retorna (vram_used_gb, vram_total_gb, gpu_temp_c) em uma unica chamada ao nvidia-smi."""
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.used,memory.total,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ],
             stderr=subprocess.DEVNULL,
             timeout=1.5,
         ).decode("utf-8").strip()
         if not out:
-            return None, None
+            return None, None, None
         parts = [p.strip() for p in out.splitlines()[0].split(",")]
-        return round(float(parts[0]) / 1024.0, 2), round(float(parts[1]) / 1024.0, 1)
+        vram_u = round(float(parts[0]) / 1024.0, 2) if len(parts) > 0 else None
+        vram_t = round(float(parts[1]) / 1024.0, 1) if len(parts) > 1 else None
+        temp_c: Optional[int] = None
+        if len(parts) > 2:
+            try:
+                temp_c = int(round(float(parts[2])))
+            except ValueError:
+                temp_c = None
+        return vram_u, vram_t, temp_c
     except Exception:
-        return None, None
+        return None, None, None
+
+
+def get_vram_usage_gb() -> Tuple[Optional[float], Optional[float]]:
+    vu, vt, _ = get_gpu_telemetry()
+    return vu, vt
 
 
 def get_ram_usage_gb() -> Tuple[Optional[float], Optional[float], Optional[float]]:
@@ -600,7 +798,16 @@ def uninstall_autostart() -> int:
 
 
 def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
-    tr = STRINGS[detect_lang(lang_override)]
+    active_lang = detect_lang(lang_override)
+    try:
+        if str(SCRIPT_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPT_DIR))
+        from doctor import detect_gpu as _detect_gpu  # noqa: E402
+
+        detected_gpu_info = _detect_gpu()
+    except Exception:
+        detected_gpu_info = None
+    tr = {**STRINGS[active_lang], **build_tray_cyber_strings(detected_gpu_info, active_lang)}
     # Instancia unica: se ja estiver rodando e passou --show, sinaliza SIGUSR1 para abrir/alternar o painel!
     lock_file = open(LOCK_PATH, "w", encoding="utf-8")
     try:
@@ -761,6 +968,26 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
         font-family: "Ubuntu Mono", "Monospace";
         font-size: 10.5px;
         font-weight: 700;
+    }
+    .temp-pill {
+        color: #67e8f9;
+        background-color: rgba(34, 211, 238, 0.13);
+        border: 1px solid rgba(34, 211, 238, 0.32);
+        border-radius: 999px;
+        padding: 1px 7px;
+        font-family: "Ubuntu Mono", "Monospace";
+        font-size: 10px;
+        font-weight: 700;
+    }
+    .temp-pill.warm {
+        color: #fbbf24;
+        background-color: rgba(245, 158, 11, 0.16);
+        border: 1px solid rgba(251, 191, 36, 0.45);
+    }
+    .temp-pill.hot {
+        color: #fca5a5;
+        background-color: rgba(239, 68, 68, 0.22);
+        border: 1px solid rgba(248, 113, 113, 0.65);
     }
     .metric-label {
         color: #cbd5e1;
@@ -1059,7 +1286,17 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             grid.set_margin_start(2)
             grid.set_margin_end(2)
             self.mode_cards: Dict[int, GlowGlassCard] = {}
-            for idx, (ctx_val, key_prefix, speed) in enumerate(CTX_PRESETS):
+            _gpu_info = detected_gpu_info
+            dynamic_presets = build_tray_ctx_presets(_gpu_info, lang=active_lang)
+            gpu_short_name = ""
+            if _gpu_info is not None and getattr(_gpu_info, "detected", False):
+                gpu_short_name = (
+                    str(_gpu_info.name)
+                    .replace("NVIDIA GeForce ", "")
+                    .replace("NVIDIA ", "")
+                    .strip()
+                )
+            for idx, (ctx_val, title_txt, sub_txt, badge_txt) in enumerate(dynamic_presets):
                 box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
                 box.set_margin_top(10)
                 box.set_margin_bottom(10)
@@ -1067,16 +1304,16 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 box.set_margin_end(11)
 
                 top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-                lt = Gtk.Label(label=tr[f"{key_prefix}_title"])
+                lt = Gtk.Label(label=title_txt)
                 lt.set_xalign(0.0)
                 lt.get_style_context().add_class("card-title")
-                lb = Gtk.Label(label=speed)
+                lb = Gtk.Label(label=badge_txt)
                 lb.set_xalign(1.0)
                 lb.get_style_context().add_class("card-badge")
                 top_row.pack_start(lt, True, True, 0)
                 top_row.pack_end(lb, False, False, 0)
 
-                ls = Gtk.Label(label=tr[f"{key_prefix}_sub"])
+                ls = Gtk.Label(label=sub_txt)
                 ls.set_xalign(0.0)
                 ls.get_style_context().add_class("card-sub")
 
@@ -1146,14 +1383,19 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             tel_box.set_margin_end(12)
 
             v_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            lv = Gtk.Label(label="VRAM")
+            lv = Gtk.Label(label=f"VRAM · {gpu_short_name}" if gpu_short_name else "VRAM")
             lv.set_xalign(0.0)
             lv.get_style_context().add_class("metric-label")
             self.lbl_vram = Gtk.Label(label="—")
             self.lbl_vram.set_xalign(1.0)
             self.lbl_vram.get_style_context().add_class("metric-val")
+            self.lbl_gpu_temp = Gtk.Label(label="—°C")
+            self.lbl_gpu_temp.get_style_context().add_class("temp-pill")
+            v_right = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            v_right.pack_start(self.lbl_vram, False, False, 0)
+            v_right.pack_end(self.lbl_gpu_temp, False, False, 0)
             v_row.pack_start(lv, False, False, 0)
-            v_row.pack_end(self.lbl_vram, False, False, 0)
+            v_row.pack_end(v_right, False, False, 0)
             self.bar_vram = Gtk.ProgressBar()
             self.bar_vram.get_style_context().add_class("tel-bar")
             self.bar_vram.get_style_context().add_class("vram")
@@ -1256,6 +1498,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             ram_u: Optional[float],
             ram_a: Optional[float],
             ram_t: Optional[float],
+            gpu_temp_c: Optional[int] = None,
             cyber_on: bool = False,
             cyber_available: bool = False,
         ) -> None:
@@ -1358,6 +1601,18 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 self.lbl_vram.set_text("N/A")
                 self.bar_vram.set_fraction(0.0)
 
+            tc = self.lbl_gpu_temp.get_style_context()
+            tc.remove_class("warm")
+            tc.remove_class("hot")
+            if gpu_temp_c is not None:
+                self.lbl_gpu_temp.set_text(f"{gpu_temp_c}°C")
+                temp_cls = classify_gpu_temp(gpu_temp_c)
+                if temp_cls in ("warm", "hot"):
+                    tc.add_class(temp_cls)
+                self.lbl_gpu_temp.show()
+            else:
+                self.lbl_gpu_temp.hide()
+
             if ram_u is not None and ram_t and ram_a is not None:
                 self.lbl_ram.set_text(tr["ram_fmt"].format(used=ram_u, tot=ram_t, avail=ram_a))
                 self.bar_ram.set_fraction(max(0.0, min(1.0, ram_u / ram_t)))
@@ -1387,6 +1642,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             self._syncing_cyber_menu: bool = False
             self._pulse_tid: Optional[int] = None
             self._pulse_phase: bool = False
+            self._last_gpu_temp: Optional[int] = None
 
             prof = load_profile()
             self.port: int = int(prof.get("preferred_port", 8080) or 8080)
@@ -1505,7 +1761,11 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             ram_u: Optional[float],
             ram_a: Optional[float],
             ram_t: Optional[float],
+            gpu_temp_c: Optional[int] = None,
         ) -> bool:
+            if gpu_temp_c is not None:
+                self._last_gpu_temp = gpu_temp_c
+            eff_temp = gpu_temp_c if gpu_temp_c is not None else self._last_gpu_temp
             self.state = state
             if state in ("busy", "external_busy"):
                 self._start_pulse()
@@ -1514,7 +1774,8 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 icon_key = "on" if state in ("on", "external") else state
                 self.indicator.set_icon_full(icons[icon_key], f"Qwen4 {state}")
 
-            vram_txt = f" | VRAM {vram_u:.2f}/{vram_t:.1f} GB" if (vram_u is not None and vram_t) else ""
+            temp_sfx = f" · {eff_temp}°C" if eff_temp is not None else ""
+            vram_txt = f" | VRAM {vram_u:.2f}/{vram_t:.1f} GB{temp_sfx}" if (vram_u is not None and vram_t) else ""
             cyber_tray = " | Cyber ⚠" if (self.cyber_mode and self.cyber_available) else ""
             if state == "on":
                 self.item_status.set_label(
@@ -1590,6 +1851,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 ram_u,
                 ram_a,
                 ram_t,
+                gpu_temp_c=eff_temp,
                 cyber_on=self.cyber_mode,
                 cyber_available=self.cyber_available,
             )
@@ -1608,7 +1870,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 if saved_ctx != self.ctx:
                     self.ctx = saved_ctx
 
-                vu, vt = get_vram_usage_gb()
+                vu, vt, gtemp = get_gpu_telemetry()
                 ru, ra, rt = get_ram_usage_gb()
                 self.cyber_available = CYBER_LORA_PATH.exists()
                 proc_alive = self.proc is not None and self.proc.poll() is None
@@ -1640,7 +1902,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                     elif new_state == "external":
                         self.cyber_mode = False
 
-                GLib.idle_add(self.apply_ui, new_state, vu, vt, ru, ra, rt)
+                GLib.idle_add(self.apply_ui, new_state, vu, vt, ru, ra, rt, gtemp)
 
             threading.Thread(target=worker, daemon=True).start()
 
@@ -1820,7 +2082,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             self.cyber_available = CYBER_LORA_PATH.exists()
             if not self.cyber_available:
                 self.cyber_mode = False
-                vu, vt = get_vram_usage_gb()
+                vu, vt, gtemp = get_gpu_telemetry()
                 ru, ra, rt = get_ram_usage_gb()
                 self.apply_ui(self.state, vu, vt, ru, ra, rt)
                 self.notify(tr["cyber_title"], tr["cyber_tooltip_missing"])
@@ -1829,7 +2091,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             # Servidor desligado: arma para o proximo start (sem reiniciar nada)
             if self.state == "off":
                 self.cyber_mode = desired
-                vu, vt = get_vram_usage_gb()
+                vu, vt, gtemp = get_gpu_telemetry()
                 ru, ra, rt = get_ram_usage_gb()
                 self.apply_ui("off", vu, vt, ru, ra, rt)
                 if desired:

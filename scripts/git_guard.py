@@ -39,6 +39,7 @@ FORBIDDEN_PATH_PREFIXES = (
     "results/",
     "third_party/",
     "build/",
+    ".specs/",
     ".venv/",
     "venv/",
     "node_modules/",
