@@ -14,6 +14,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import bench_baseline  # noqa: E402
 import compare_runs  # noqa: E402
 import doctor  # noqa: E402
 import run_safe  # noqa: E402
@@ -525,6 +526,91 @@ class TestSlice2ArchAndUi(unittest.TestCase):
             self.assertEqual(len(runs), 2)
             self.assertEqual(compare_runs.fmt_cache_kv(runs[0]["config"]), "-")
             self.assertIn("LRU 6016M", compare_runs.fmt_cache_kv(runs[1]["config"]))
+
+    def test_mainline_engine_selection_and_ampere_budget(self) -> None:
+        gpu_ampere = _make_gpu(name="NVIDIA GeForce RTX 3060", vram_gb=12.0, vram_free_gb=11.2, compute_cap="8.6", pcie_gen=4)
+        gpu_ada = _make_gpu(name="NVIDIA GeForce RTX 4090", vram_gb=24.0, vram_free_gb=23.0, compute_cap="8.9", pcie_gen=4)
+        gpu_turing = _make_gpu(
+            name="NVIDIA GeForce GTX 1660 SUPER",
+            vram_gb=6.0,
+            vram_free_gb=5.4,
+            compute_cap="7.5",
+            has_tensor_cores=False,
+            est_bandwidth_gbs=336.0,
+            pcie_gen=3,
+        )
+        gpu_metal = _make_gpu(name="Apple M3 Max", vram_gb=21.4, vram_free_gb=21.4, compute_cap="metal", backend="metal", unified_memory=True, pcie_gen=0)
+
+        self.assertEqual(run_safe.preferred_engine_for_gpu(gpu_ampere), "llama.cpp")
+        self.assertEqual(run_safe.preferred_engine_for_gpu(gpu_ada), "llama.cpp")
+        self.assertEqual(run_safe.preferred_engine_for_gpu(gpu_turing), "ik_llama.cpp")
+        self.assertEqual(run_safe.preferred_engine_for_gpu(gpu_metal), "llama.cpp")
+
+        self.assertEqual(setup_wizard.engine_name("86"), "llama.cpp")
+        self.assertEqual(setup_wizard.engine_name("89"), "llama.cpp")
+        self.assertEqual(setup_wizard.engine_name("75"), "ik_llama.cpp")
+        self.assertEqual(setup_wizard.engine_name("cpu"), "ik_llama.cpp")
+
+        # -ub 2048 only on mainline CUDA Qwen4 with >8.5 GB total & >=8 GB free
+        self.assertEqual(run_safe.resolve_ubatch_size(gpu_ampere, "llama.cpp", qwen4=True), 2048)
+        self.assertEqual(run_safe.resolve_ubatch_size(gpu_ampere, "llama.cpp", qwen4=False), 0)
+        self.assertEqual(run_safe.resolve_ubatch_size(gpu_ampere, "ik_llama.cpp", qwen4=True), 0)
+        self.assertEqual(run_safe.resolve_ubatch_size(gpu_turing, "llama.cpp", qwen4=True), 0)
+        gpu_busy = _make_gpu(vram_gb=12.0, vram_free_gb=5.5, compute_cap="8.6", pcie_gen=4)
+        self.assertEqual(run_safe.resolve_ubatch_size(gpu_busy, "llama.cpp", qwen4=True), 0)
+
+        # Mainline 128K & 256K Q8_0 ClassLRU budgets account for F16 indexer + -ub 2048 compute buffer
+        self.assertEqual(run_safe.estimate_kv_cache_gb(131072, 12.0, kv_profile="auto", has_ictk=False), 1.78)
+        self.assertEqual(run_safe.estimate_kv_cache_gb(262144, 12.0, kv_profile="auto", has_ictk=False), 3.50)
+        lru_128 = run_safe.compute_auto_moe_cache_mib(
+            gpu_ampere, 131072, 40, False, kv_profile="auto", engine_kind="llama.cpp", ubatch_size=2048
+        )
+        lru_256 = run_safe.compute_auto_moe_cache_mib(
+            gpu_ampere, 262144, 40, False, kv_profile="auto", engine_kind="llama.cpp", ubatch_size=2048
+        )
+        self.assertEqual(lru_128, 5120)
+        self.assertEqual(lru_256, 3328)
+
+        # Mainline command emits lazy mmap + -ub 2048 + ClassLRU + --lora-init-without-apply (never ik_llama-only flags)
+        model = Path("models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
+        lora = Path("models/lora/Qwen4-35B-A3B-Cyber-LoRA.gguf")
+        cmd, _ = run_safe.build_command(
+            binary_display="third_party/llama.cpp/build/bin/llama-server",
+            supported_flags=set(),
+            engine_kind="llama.cpp",
+            model_path=model,
+            mode="server",
+            host="127.0.0.1",
+            port=8080,
+            gpu=gpu_ampere,
+            cpu=_make_cpu(),
+            ngl=99,
+            n_cpu_moe=40,
+            ctx_size=262144,
+            threads=6,
+            moe_cache_mib=lru_256,
+            kv_profile="auto",
+            extra_args=[],
+            qwen4=True,
+            cyber_mode="standby",
+            cyber_lora_path=lora,
+            moe_cache_cpu_share="auto",
+            ubatch_size=2048,
+        )
+        for req in ("--load-mode", "mmap", "--lazy-mode", "on", "-ub", "2048", "-b", "--moe-cache-mib", "--moe-cache-cpu-share", "--lora-scaled", f"{lora}:0.0"):
+            self.assertIn(req, cmd)
+        for forbidden in ("-dple", "-dexp", "-ictk", "--moe-cache-policy"):
+            self.assertNotIn(forbidden, cmd)
+
+    def test_bench_baseline_parses_both_engines(self) -> None:
+        ik_err = (
+            "llama_perf_context_print: prompt eval time = 1234.50 ms / 180 tokens ( 6.86 ms per token, 145.81 tokens per second)\n"
+            "llama_perf_context_print:        eval time = 9000.00 ms / 512 runs   (17.58 ms per token,  56.89 tokens per second)\n"
+        )
+        self.assertEqual(bench_baseline.parse_timings(ik_err), (145.81, 56.89, 180, 512))
+
+        ml_out = "Some generated answer...\n[ Prompt: 422.3 t/s | Generation: 58.7 t/s ]\n"
+        self.assertEqual(bench_baseline.parse_timings("", ml_out), (422.3, 58.7, None, None))
 
 
 if __name__ == "__main__":

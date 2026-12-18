@@ -132,7 +132,42 @@ def check_cuda_arch_mismatch(
     )
 
 
-def find_binary(mode: str, explicit_bin: Optional[str]) -> Tuple[Optional[str], str]:
+def preferred_engine_for_gpu(gpu: Optional[GPUInfo]) -> str:
+    """
+    Seleciona o motor padrao ideal para a GPU ativa:
+      - macOS / Metal           -> llama.cpp (mainline)
+      - Linux/CUDA SM >= 8.0    -> llama.cpp (mainline: -ub 2048 prefill 3x+, -1.25 GB VRAM, LCP prefix cache + ClassLRU)
+      - Linux/CUDA SM < 8.0/CPU -> ik_llama.cpp (patch Turing SM 7.5 + -ictk q8_0 + 6 GB VRAM tuning)
+    """
+    if pu.is_macos() or (gpu is not None and gpu.backend == "metal"):
+        return "llama.cpp"
+    if gpu is not None and gpu.detected and gpu.backend == "cuda":
+        cap = (gpu.compute_cap or "").strip()
+        try:
+            if float(cap) >= 8.0:
+                return "llama.cpp"
+        except ValueError:
+            pass
+    return "ik_llama.cpp"
+
+
+def resolve_ubatch_size(gpu: GPUInfo, engine_kind: str, qwen4: bool) -> int:
+    """
+    No llama.cpp mainline em GPUs CUDA > 8.5 GB (com folga >= 8 GB livres), `-ub 2048 -b 2048`
+    eleva o prefill de 32K-192K de ~288-450 para ~884-950 tok/s (+2x-3x) custando ~0.65 GiB de compute buffer.
+    """
+    if engine_kind == "llama.cpp" and qwen4 and gpu.detected and gpu.backend == "cuda":
+        if gpu.vram_gb > 8.5 and gpu.vram_free_gb >= 8.0:
+            return 2048
+    return 0
+
+
+def find_binary(
+    mode: str,
+    explicit_bin: Optional[str],
+    preferred_engine: Optional[str] = None,
+    strict_engine: bool = False,
+) -> Tuple[Optional[str], str]:
     """Localiza o binario e tenta identificar se e ik_llama.cpp ou llama.cpp."""
     target = "llama-server" if mode == "server" else "llama-cli"
 
@@ -140,22 +175,25 @@ def find_binary(mode: str, explicit_bin: Optional[str]) -> Tuple[Optional[str], 
     if explicit_bin:
         candidates.append((Path(explicit_bin), "custom"))
 
+    pref = preferred_engine or ("llama.cpp" if pu.is_macos() else "ik_llama.cpp")
     local = [
         (Path("third_party/ik_llama.cpp/build/bin") / target, "ik_llama.cpp"),
         (Path("third_party/llama.cpp/build/bin") / target, "llama.cpp"),
     ]
-    if pu.is_macos():
-        # No Mac o alvo e o llama.cpp mainline com Metal
+    if pref == "llama.cpp":
         local.reverse()
+    if strict_engine and pref in ("ik_llama.cpp", "llama.cpp"):
+        local = [item for item in local if item[1] == pref]
     candidates.extend(local)
 
     for path, hint in candidates:
         if path.exists() and os.access(path, os.X_OK):
             return str(path), hint
 
-    found = shutil.which(target)
-    if found:
-        return found, "path"
+    if not strict_engine:
+        found = shutil.which(target)
+        if found:
+            return found, "path"
 
     return None, "not-installed"
 
@@ -275,7 +313,11 @@ def resolve_kv_types(
 
 
 def estimate_kv_cache_gb(
-    ctx_size: int, vram_gb: float, kv_profile: str = "auto", backend: str = "cuda"
+    ctx_size: int,
+    vram_gb: float,
+    kv_profile: str = "auto",
+    backend: str = "cuda",
+    has_ictk: bool = True,
 ) -> float:
     """Estima footprint real (GiB) do KV + indexer QSA + estado fixo DeltaNet (medido no llama_kv_cache_init)."""
     ctk, ctv, ictk, _ = resolve_kv_types(ctx_size, vram_gb, kv_profile=kv_profile, backend=backend, qwen4=True)
@@ -292,8 +334,8 @@ def estimate_kv_cache_gb(
         "q4_0": 0.352,    # 360.70 MiB medidos
         "iq4_nl": 0.352,  # 360.70 MiB medidos
     }
-    # Indexer QSA (cache_kr + cache_kp) por 131072 tokens: f16 = 400.78 MiB, q8_0 = 212.92 MiB
-    per_128k_idx = 0.208 if ictk == "q8_0" else 0.391
+    # Indexer QSA (cache_kr + cache_kp) por 131072 tokens: f16 = 400.78 MiB, q8_0 = 212.92 MiB (ik_llama -ictk)
+    per_128k_idx = 0.208 if (has_ictk and ictk == "q8_0") else 0.391
 
     per_128k_total = per_128k_half.get(ctk, 0.665) + per_128k_half.get(ctv, 0.665) + per_128k_idx
     return round(fixed_deltanet_gb + (ctx_size / 131072.0) * per_128k_total, 2)
@@ -348,16 +390,22 @@ def compute_auto_moe_cache_mib(
     safe_vram: bool,
     kv_profile: str = "auto",
     backbone_gb: float = 21.5,
+    engine_kind: str = "ik_llama.cpp",
+    ubatch_size: int = 0,
+    extra_core_gb: float = 0.0,
 ) -> int:
     """Calcula orcamento seguro para ClassLRU MoE Cache usando a VRAM livre que sobra apos modelo + camadas fixas + KV + monitor."""
     if not gpu.detected or n_cpu_moe <= 0 or gpu.backend != "cuda":
-        # ClassLRU (--moe-cache-mib) e uma feature CUDA do ik_llama.cpp
+        # ClassLRU (--moe-cache-mib) e uma feature CUDA (ik_llama.cpp e llama.cpp mainline)
         return 0
-    # Medido real na 1660 Super: 2016 MiB modelo + 493 MiB compute + ~125 MiB runtime = ~2.57 GiB
-    # Reserva +0.10 GiB extras em ctx >= 128k para pico de workspace no prefill longo (medido em 66k!)
-    base_model_gb = 2.70 if ctx_size >= 131072 else 2.60
+    # Medido real na 1660 Super / RTX 3060: ~2.60-2.70 GiB base (+0.65 GiB no mainline com -ub 2048)
+    has_ictk = engine_kind == "ik_llama.cpp"
+    ubatch_extra_gb = 0.65 if (engine_kind == "llama.cpp" and ubatch_size >= 2048) else 0.0
+    base_model_gb = (2.70 if ctx_size >= 131072 else 2.60) + ubatch_extra_gb + max(0.0, extra_core_gb)
     static_moe_gb = estimate_static_moe_gb(n_cpu_moe, backbone_gb)
-    kv_gb = estimate_kv_cache_gb(ctx_size, gpu.vram_gb, kv_profile=kv_profile)
+    kv_gb = estimate_kv_cache_gb(
+        ctx_size, gpu.vram_gb, kv_profile=kv_profile, backend=gpu.backend, has_ictk=has_ictk
+    )
     monitor_margin_gb = (DISPLAY_HEADROOM_GB + 0.45) if safe_vram else (DISPLAY_HEADROOM_GB + 0.15)
     spare_gb = gpu.vram_free_gb - (base_model_gb + static_moe_gb + kv_gb + monitor_margin_gb)
     if spare_gb < 0.35:
@@ -581,6 +629,8 @@ def check_vram_fit(
     n_cpu_moe: int = QWEN4_TOTAL_LAYERS,
     backbone_gb: float = 21.5,
     qwen4: bool = True,
+    has_ictk: bool = True,
+    ubatch_size: int = 0,
 ) -> Tuple[str, float, float, str]:
     """
     Verifica se o contexto + KV + camadas estaticas cabem na VRAM livre atual (com apps paralelos).
@@ -591,8 +641,11 @@ def check_vram_fit(
     """
     if (not qwen4) or (not gpu.detected) or gpu.backend != "cuda":
         return "ok", 0.0, gpu.vram_free_gb, ""
-    base_model_gb = 2.70 if ctx_size >= 131072 else 2.60
-    est_kv = estimate_kv_cache_gb(ctx_size, gpu.vram_gb, kv_profile=kv_profile, backend=gpu.backend)
+    ubatch_extra_gb = 0.65 if ((not has_ictk) and ubatch_size >= 2048) else 0.0
+    base_model_gb = (2.70 if ctx_size >= 131072 else 2.60) + ubatch_extra_gb
+    est_kv = estimate_kv_cache_gb(
+        ctx_size, gpu.vram_gb, kv_profile=kv_profile, backend=gpu.backend, has_ictk=has_ictk
+    )
     static_moe_gb = estimate_static_moe_gb(n_cpu_moe, backbone_gb)
     required_gb = round(base_model_gb + static_moe_gb + est_kv, 2)
     spare_gb = round(gpu.vram_free_gb - required_gb, 2)
@@ -632,6 +685,8 @@ def check_guardrails(
     qwen4: bool = True,
     n_cpu_moe: int = QWEN4_TOTAL_LAYERS,
     backbone_gb: float = 21.5,
+    engine_kind: str = "ik_llama.cpp",
+    ubatch_size: int = 0,
 ) -> Tuple[List[str], List[str]]:
     """Retorna (warnings, blocking_errors)."""
     warnings: List[str] = []
@@ -679,6 +734,8 @@ def check_guardrails(
             n_cpu_moe=n_cpu_moe,
             backbone_gb=backbone_gb,
             qwen4=qwen4,
+            has_ictk=(engine_kind == "ik_llama.cpp"),
+            ubatch_size=ubatch_size,
         )
         if fit_status == "block":
             if allow_unsafe:
@@ -736,6 +793,7 @@ def build_command(
     cyber_mode: str = "off",
     cyber_lora_path: Optional[Path] = None,
     moe_cache_cpu_share: str = "auto",
+    ubatch_size: int = 0,
 ) -> Tuple[List[str], List[Tuple[str, str]]]:
     """Monta comando seguro + lista explicativa (flag, motivo)."""
     # Quando o binario ainda nao existe (dry-run), usa conjunto padrao do engine alvo
@@ -787,6 +845,10 @@ def build_command(
             "--lazy-mode",
             "-ctk",
             "-ctv",
+            "-ub",
+            "-b",
+            "--moe-cache-mib",
+            "--moe-cache-cpu-share",
             "--lora",
             "--lora-scaled",
             "--lora-init-without-apply",
@@ -910,8 +972,16 @@ def build_command(
         if (not already_kv) and ctk and ctv and has_flag("-ctk") and has_flag("-ctv"):
             cmd.extend(["-ctk", ctk, "-ctv", ctv])
             if qwen4:
-                kv_est = estimate_kv_cache_gb(ctx_size, gpu.vram_gb, kv_profile=kv_profile, backend=gpu.backend)
-                kv_note = f"Perfil KV ({kv_desc}): encolhe o KV das 10 camadas QSA (~{kv_est:.2f} GB total c/ indexer), liberando ClassLRU ou 256k."
+                has_ictk_flag = has_flag("-ictk")
+                kv_est = estimate_kv_cache_gb(
+                    ctx_size,
+                    gpu.vram_gb,
+                    kv_profile=kv_profile,
+                    backend=gpu.backend,
+                    has_ictk=has_ictk_flag,
+                )
+                kv_label = kv_desc if has_ictk_flag else kv_desc.replace(" + ictk q8_0", "")
+                kv_note = f"Perfil KV ({kv_label}): encolhe o KV das 10 camadas QSA (~{kv_est:.2f} GB total c/ indexer), liberando ClassLRU ou 256k."
             else:
                 kv_note = f"Perfil KV ({kv_desc}): reduz uso de VRAM/memoria no contexto longo."
             explanations.append((f"-ctk {ctk} -ctv {ctv}", kv_note))
@@ -923,6 +993,17 @@ def build_command(
                     "Quantiza o indexer K-cache do Qwen4 (QSA) de f16 para 8-bit (-188 MiB em 128k, 100% recall em 66k tokens).",
                 )
             )
+
+    # Batch/ubatch otimizado no llama.cpp mainline (Ampere+ > 8.5 GB): 3x prefill (884-950 tok/s) em contexto longo
+    already_ub = any(f in extra_args for f in ("-ub", "--ubatch-size", "-b", "--batch-size"))
+    if qwen4 and (not already_ub) and ubatch_size > 0 and has_flag("-ub") and has_flag("-b"):
+        cmd.extend(["-ub", str(ubatch_size), "-b", str(ubatch_size)])
+        explanations.append(
+            (
+                f"-ub {ubatch_size} -b {ubatch_size}",
+                f"TURBO PREFILL (mainline): micro-batch {ubatch_size} amortiza leitura MoE na DDR4 (884-950 tok/s prefill + 99% LCP cache).",
+            )
+        )
 
     # Descoberta Roofline: ClassLRU MoE VRAM Cache + cpu-share adaptativo por geracao PCIe
     already_cache = any(f == "--moe-cache-mib" for f in extra_args)
@@ -950,25 +1031,34 @@ def build_command(
             explanations.append(
                 (
                     f"--lora {cyber_lora_path.name}",
-                    "Cybersec Mode ATIVO no boot (LoRA AppSec/Red-team, +0.9 MiB VRAM; reduz decode para ~19 tok/s).",
+                    "Cybersec Mode ATIVO no boot (LoRA AppSec/Red-team, +0.9 MiB VRAM; reduz decode para ~19-23 tok/s).",
                 )
             )
-        elif cyber_mode == "standby" and mode == "server" and has_flag("--lora-scaled"):
-            cmd.extend(["--lora-scaled", str(cyber_lora_path), "0.0"])
-            explanations.append(
-                (
-                    f"--lora-scaled {cyber_lora_path.name} 0.0",
-                    "Cybersec Mode em standby (scale=0.0 real em /lora-adapters, velocidade total; hot-toggle via POST /lora-adapters).",
+        elif cyber_mode == "standby" and mode == "server":
+            if engine_kind == "ik_llama.cpp" and has_flag("--lora-scaled"):
+                cmd.extend(["--lora-scaled", str(cyber_lora_path), "0.0"])
+                explanations.append(
+                    (
+                        f"--lora-scaled {cyber_lora_path.name} 0.0",
+                        "Cybersec Mode em standby (scale=0.0 real em /lora-adapters, velocidade total; hot-toggle via POST /lora-adapters).",
+                    )
                 )
-            )
-        elif cyber_mode == "standby" and mode == "server" and has_flag("--lora-init-without-apply"):
-            cmd.extend(["--lora", str(cyber_lora_path), "--lora-init-without-apply"])
-            explanations.append(
-                (
-                    f"--lora {cyber_lora_path.name} (standby)",
-                    "Cybersec Mode em standby (velocidade total; hot-toggle instantaneo via POST /lora-adapters).",
+            elif has_flag("--lora-scaled"):
+                cmd.extend(["--lora-scaled", f"{cyber_lora_path}:0.0"])
+                explanations.append(
+                    (
+                        f"--lora-scaled {cyber_lora_path.name}:0.0",
+                        "Cybersec Mode em standby (scale=0.0 real em /lora-adapters, velocidade total; hot-toggle via POST /lora-adapters).",
+                    )
                 )
-            )
+            elif has_flag("--lora-init-without-apply"):
+                cmd.extend(["--lora", str(cyber_lora_path), "--lora-init-without-apply"])
+                explanations.append(
+                    (
+                        f"--lora {cyber_lora_path.name} --lora-init-without-apply",
+                        "Cybersec Mode em standby (velocidade total; hot-toggle instantaneo via POST /lora-adapters).",
+                    )
+                )
 
     if extra_args:
         cmd.extend(extra_args)
@@ -1057,7 +1147,13 @@ def main() -> int:
         profile_file.write_text(json.dumps(saved_profile, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(f"[OK] Contexto padrao {chosen_ctx} salvo em {profile_file} (altere depois com `make config` ou `/config`).\n")
 
-    binary, bin_source = find_binary(args.mode, args.explicit_bin)
+    pref_engine = args.engine if args.engine != "auto" else preferred_engine_for_gpu(gpu)
+    binary, bin_source = find_binary(
+        args.mode,
+        args.explicit_bin,
+        preferred_engine=pref_engine,
+        strict_engine=(args.engine != "auto"),
+    )
     supported_flags, detected_engine = inspect_supported_flags(binary)
 
     if args.engine != "auto":
@@ -1065,7 +1161,7 @@ def main() -> int:
     elif detected_engine != "unknown":
         engine_kind = detected_engine
     else:
-        engine_kind = "llama.cpp" if gpu.backend == "metal" else "ik_llama.cpp"
+        engine_kind = pref_engine
 
     q = str(saved_profile.get("recommended_quant", "UD-IQ4_XS") or "UD-IQ4_XS")
     default_model_path = Path(f"models/{q}/Qwen4-35B-A3B-{q}-00001-of-00002.gguf")
@@ -1074,6 +1170,12 @@ def main() -> int:
     )
     backbone_gb = quant_backbone_gb(model_path)
     qwen4 = is_qwen4_model(model_path)
+    ubatch_size = resolve_ubatch_size(gpu, engine_kind, qwen4)
+    has_moe_cache_support = (
+        engine_kind == "ik_llama.cpp"
+        or "--moe-cache-mib" in supported_flags
+        or (not supported_flags and gpu.backend == "cuda")
+    )
 
     saved_ctx = int(saved_profile.get("recommended_ctx", 0) or 0)
     # Em modelos genericos (nao-Qwen4), nao herda o 128k/256k salvo do Qwen4 (DeltaNet) sem --ctx explicito
@@ -1085,7 +1187,7 @@ def main() -> int:
         backbone_gb=backbone_gb,
         ctx_hint=requested_ctx,
         qwen4=qwen4,
-        prefer_classlru=(engine_kind == "ik_llama.cpp"),
+        prefer_classlru=has_moe_cache_support,
     )
     ngl = args.ngl if args.ngl >= 0 else int(budget["ngl"])
     n_cpu_moe = args.ncmoe if args.ncmoe >= 0 else int(budget["n_cpu_moe"])
@@ -1113,9 +1215,11 @@ def main() -> int:
         qwen4=qwen4,
         n_cpu_moe=n_cpu_moe,
         backbone_gb=backbone_gb,
+        engine_kind=engine_kind,
+        ubatch_size=ubatch_size,
     )
-    if engine_kind == "ik_llama.cpp":
-        arch_warn = check_cuda_arch_mismatch(gpu, Path("third_party/ik_llama.cpp"))
+    if engine_kind in ("ik_llama.cpp", "llama.cpp") and gpu.backend == "cuda":
+        arch_warn = check_cuda_arch_mismatch(gpu, Path(f"third_party/{engine_kind}"))
         if arch_warn:
             warnings.append(arch_warn)
 
@@ -1163,8 +1267,18 @@ def main() -> int:
     elif saved_cache_mode == "off":
         moe_cache_mib = 0
     else:
+        # GGUF Cybersec merged (arquivo unico) ocupa ~0.55 GiB a mais nos tensores core na GPU que o UD-IQ4_XS
+        extra_core_gb = 0.55 if (using_merged_cyber or ("cyber" in model_path.name.lower() and qwen4)) else 0.0
         moe_cache_mib = compute_auto_moe_cache_mib(
-            gpu, ctx_size, n_cpu_moe, args.safe_vram, kv_profile=kv_profile, backbone_gb=backbone_gb
+            gpu,
+            ctx_size,
+            n_cpu_moe,
+            args.safe_vram,
+            kv_profile=kv_profile,
+            backbone_gb=backbone_gb,
+            engine_kind=engine_kind,
+            ubatch_size=ubatch_size,
+            extra_core_gb=extra_core_gb,
         )
 
     binary_display = binary or (
@@ -1191,6 +1305,7 @@ def main() -> int:
         cyber_mode=effective_cyber_mode,
         cyber_lora_path=cyber_lora_path if effective_cyber_mode != "off" else None,
         moe_cache_cpu_share=args.moe_cache_cpu_share,
+        ubatch_size=ubatch_size,
     )
 
     print("=" * 76)

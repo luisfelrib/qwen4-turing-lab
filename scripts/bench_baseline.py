@@ -107,15 +107,16 @@ def get_available_ram_gib() -> float:
         return 0.0
 
 
-def find_cli_binary(requested: str) -> Tuple[Optional[str], str]:
+def find_cli_binary(requested: str, preferred_engine: Optional[str] = None) -> Tuple[Optional[str], str]:
     if requested != "auto":
         p = shutil.which(requested) or (requested if Path(requested).exists() else None)
         return p, "custom"
+    pref = preferred_engine or ("llama.cpp" if pu.is_macos() else "ik_llama.cpp")
     local = [
         (Path("third_party/ik_llama.cpp/build/bin/llama-cli"), "ik_llama.cpp"),
         (Path("third_party/llama.cpp/build/bin/llama-cli"), "llama.cpp"),
     ]
-    if pu.is_macos():
+    if pref == "llama.cpp":
         local.reverse()
     for candidate, name in local:
         if candidate.exists() and os.access(candidate, os.X_OK):
@@ -124,16 +125,17 @@ def find_cli_binary(requested: str) -> Tuple[Optional[str], str]:
     return found, "llama.cpp"
 
 
-def parse_timings(stderr_text: str) -> Tuple[Optional[float], Optional[float], Optional[int], Optional[int]]:
-    """Extrai prompt eval (prefill) e eval (decode) tok/s do log padrao do ik_llama/llama-cli."""
+def parse_timings(stderr_text: str, stdout_text: str = "") -> Tuple[Optional[float], Optional[float], Optional[int], Optional[int]]:
+    """Extrai prompt eval (prefill) e eval (decode) tok/s do log do ik_llama.cpp ou llama.cpp mainline."""
     pp_tps = None
     tg_tps = None
     pp_tokens = None
     tg_tokens = None
+    combined = (stderr_text or "") + "\n" + (stdout_text or "")
 
     m_pp = re.search(
         r"prompt eval time\s*=\s*[\d.]+\s*ms\s*/\s*(\d+)\s*(?:tokens|runs).*?([\d.]+)\s*tokens per second",
-        stderr_text,
+        combined,
     )
     if m_pp:
         pp_tokens = int(m_pp.group(1))
@@ -141,11 +143,20 @@ def parse_timings(stderr_text: str) -> Tuple[Optional[float], Optional[float], O
 
     m_tg = re.search(
         r"(?<!prompt )eval time\s*=\s*[\d.]+\s*ms\s*/\s*(\d+)\s*(?:tokens|runs).*?([\d.]+)\s*tokens per second",
-        stderr_text,
+        combined,
     )
     if m_tg:
         tg_tokens = int(m_tg.group(1))
         tg_tps = round(float(m_tg.group(2)), 2)
+
+    # Fallback para formato compacto do llama-cli mainline: "[ Prompt: 422.3 t/s | Generation: 56.1 t/s ]"
+    if pp_tps is None or tg_tps is None:
+        m_main = re.search(r"\[\s*Prompt:\s*([\d.]+)\s*t/s\s*\|\s*Generation:\s*([\d.]+)\s*t/s\s*\]", combined)
+        if m_main:
+            if pp_tps is None:
+                pp_tps = round(float(m_main.group(1)), 2)
+            if tg_tps is None:
+                tg_tps = round(float(m_main.group(2)), 2)
 
     return pp_tps, tg_tps, pp_tokens, tg_tokens
 
@@ -172,13 +183,13 @@ def main() -> int:
     args = parser.parse_args()
 
     from doctor import detect_cpu, detect_gpu  # noqa: E402
-    from run_safe import resolve_kv_types, resolve_moe_cache_cpu_share  # noqa: E402
+    from run_safe import preferred_engine_for_gpu, resolve_kv_types, resolve_moe_cache_cpu_share  # noqa: E402
 
     gpu = detect_gpu()
     if args.threads <= 0:
         args.threads = max(1, detect_cpu().physical_cores)
 
-    cli_bin, engine_name = find_cli_binary(args.llama_cli)
+    cli_bin, engine_name = find_cli_binary(args.llama_cli, preferred_engine=preferred_engine_for_gpu(gpu))
     if not cli_bin:
         print("[ERRO] Binario 'llama-cli' nao encontrado. Compile com: make setup")
         return 1
@@ -258,6 +269,8 @@ def main() -> int:
         cmd.append("-no-cnv")
     elif "--single-turn" in help_text:
         cmd.append("--single-turn")
+        if "--simple-io" in help_text:
+            cmd.append("--simple-io")
     if qwen4 and "-dexp" in help_text:
         cmd.append("-dexp")
     if qwen4 and args.ncmoe > 0:
@@ -358,7 +371,7 @@ def main() -> int:
             print((stderr_txt or stdout_txt)[-1200:])
             return proc.returncode
 
-        pp_tps, tg_tps, pp_tok, tg_tok = parse_timings(stderr_txt)
+        pp_tps, tg_tps, pp_tok, tg_tok = parse_timings(stderr_txt, stdout_txt)
         if pp_tps is not None:
             pp_runs.append(pp_tps)
         if tg_tps is not None:

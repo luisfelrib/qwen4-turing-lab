@@ -1,6 +1,6 @@
 # qwen4-turing-lab
 
-**Run a 56B-parameter MoE model (`Qwen4-35B-A3B` + `20.5B Engram`) at up to 41.8 tok/s on a 6 GB GTX 1660 SUPER or up to 56.0 tok/s (and 256K pure Q8_0 context at 52.0 tok/s) on a 12 GB RTX 3060 — with transparent multi-GPU ClassLRU VRAM caching, kernel-level OOM protection, auto CUDA arch rebuilds, and a zero-dependency terminal TUI.**
+**Run a 56B-parameter MoE model (`Qwen4-35B-A3B` + `20.5B Engram`) at up to 41.8 tok/s on a 6 GB GTX 1660 SUPER or up to 62.5 tok/s warm decode, 894–1,572 tok/s prefill, and 197K real filled context (43.3 tok/s, 88.4% speed retention, 5/5 executable code PASS) on a 12 GB RTX 3060 — with automatic mainline `llama.cpp` (Ampere+) / `ik_llama.cpp` (Turing) selection, ClassLRU VRAM caching, kernel-level OOM protection, execution-verified coding benchmarks, and a zero-dependency terminal TUI.**
 
 ---
 
@@ -34,10 +34,12 @@ Need disk space? `make list-models` shows what is downloaded, and `make clean-mo
 
 ## Latest Updates
 
-- **Transparent Dual-GPU Support (`6 GB Turing SM 7.5` + `12 GB Ampere SM 8.6` + `make rebuild`)** — auto-detects GPU VRAM, `CUDA_ARCH`, and PCIe Gen, applies **ClassLRU-first** budgeting across all 40 MoE layers with zero OOM, and unlocks **54.6–56.0 tok/s** decode (`32K–64K F16` / `128K Q8_0`), **52.0 tok/s at 256K pure `Q8_0`**, **277 tok/s 66K prefill**, **8/8 short + 6/6 @ 66.1K quality** on an RTX 3060 12 GB while preserving 100% of the GTX 1660 SUPER 6 GB tuning · [docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)
-- **Optional Cybersec Mode (`make download-cyber-lora`, Glass Panel & Tray Hot-Toggle)** — toggle [Qwen4-35B-A3B-Cyber](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF) ON/OFF live (<100 ms) via a verified **71 MB LoRA** (+0.93 MiB VRAM, defaults to OFF at full speed; ~19 tok/s on 1660S / ~23 tok/s on RTX 3060 when ON), validated by a deterministic A/B suite (`make quality-cyber`) · [docs/CYBERSEC_MODE.md](docs/CYBERSEC_MODE.md)
-- **Ubuntu/GNOME Glass Control Center & OpenCode Ready (`make tray`, `make server`)** — native top-bar ON/OFF widget with Gemini-style hover glow, live VRAM/RAM bars, 1-click GPU-aware presets (32K–256K), and verified multi-turn `tool_calls` for OpenCode · [opencode.example.json](opencode.example.json)
-- **KV `IQ4_NL` + QSA Indexer `Q8_0` (`-ictk q8_0`)** — 128K + ClassLRU (**37.9–39.3 tok/s** on 6 GB), **256K in 6 GB VRAM (31.5 tok/s)**, **256K pure `Q8_0` in 12 GB VRAM (52.0 tok/s)**, 6/6 pass at 66.1K tokens (`make big-ctx` / `make quality-long`) · [docs/KV_CACHE_EXPLORATION.md](docs/KV_CACHE_EXPLORATION.md)
+- **Mainline `llama.cpp` Auto-Upgrade for Ampere+ (`SM >= 8.0`) + 197K Filled-Context & Execution-Verified Coding Suite** — empirical A/B testing on RTX 3060 12 GB (`SM 8.6`) proved recent mainline `llama.cpp` (with native ClassLRU, `--load-mode mmap --lazy-mode on`, QSA `q8_0` CUDA kernels, and `-ub 2048 -b 2048`) beats `ik_llama.cpp` across every metric: **884–951 tok/s prefill** (up to **1,572 tok/s** with `-ub 8192`), **62.5 tok/s** warm decode / **50.6–52.7 tok/s** filled 32K decode, **-1.25 GB less VRAM**, and **94–99% real LCP prefix-cache reuse** (critical for OpenCode/Pi/Aider). At **197,259 real filled tokens** inside 256K `Q8_0`, decode holds **43.3 tok/s (88.4% retention)** with **5/5 executable code PASS** and zero context-rot hallucinations. Added `make quality-code` (**7/8 = 87.5%** @ **59.1 tok/s**, real isolated `python3 -I` unit-test execution) and `make context-curve` · [docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)
+- **OpenCode v2 Offline Privacy Lockdown (`opencode.example.json`)** — strict zero-cloud defaults (`"share": "disabled"`, `"update": "disable"`, `"websearch": false`, deny-all `provider.use` & `websearch.use` policies allowing only `qwen4-local`) + `OPENCODE_DISABLE_*` env guidance · [opencode.example.json](opencode.example.json)
+- **Transparent Dual-GPU Support (`6 GB Turing SM 7.5` + `12 GB Ampere SM 8.6` + `make rebuild`)** — auto-selects `ik_llama.cpp` (+ SM 7.5 patch) on Turing and mainline `llama.cpp` (+ `-ub 2048`) on Ampere+ (`ENGINE=ik_llama.cpp` override always available), applies **ClassLRU-first** budgeting across all 40 MoE layers with zero OOM, and keeps 100% of the GTX 1660 SUPER 6 GB tuning intact · [docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)
+- **Optional Cybersec Mode (`make download-cyber-lora` / `make download-cyber-merged`)** — toggle [Qwen4-35B-A3B-Cyber](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF) ON/OFF live (<100 ms) via a verified **71 MB LoRA** (`--lora-scaled <path>:0.0` on mainline / `--lora-scaled <path> 0.0` on `ik_llama.cpp`) or auto-detected 29.7 GiB merged `IQ4_XS` GGUF at full speed · [docs/CYBERSEC_MODE.md](docs/CYBERSEC_MODE.md)
+- **Ubuntu/GNOME Glass Control Center & OpenCode Ready (`make tray`, `make server`)** — native top-bar ON/OFF widget with live VRAM/RAM bars, blocking VRAM pre-flight guardrail, 1-click GPU-aware presets (32K–256K), and verified multi-turn `tool_calls` · [opencode.example.json](opencode.example.json)
+- **KV `IQ4_NL` + QSA Indexer `Q8_0` (`-ictk q8_0`)** — 128K + ClassLRU (**37.9–39.3 tok/s** on 6 GB), **256K in 6 GB VRAM (31.5 tok/s)**, **256K pure `Q8_0` in 12 GB VRAM (49.0 → 43.3 tok/s up to 197K filled)** · [docs/KV_CACHE_EXPLORATION.md](docs/KV_CACHE_EXPLORATION.md)
 
 ---
 
@@ -125,7 +127,32 @@ Measured on the exact same host (**AMD Ryzen 5 5600X + 32 GB DDR4 + B550M DS3H +
 | **`256K` `Q8_0` + `-ictk q8_0`** *(auto ultra-long)* | **`4480 MiB`** | **`131.9 tok/s`** | **`52.04 tok/s`** *(+65% vs 1660S)* | `11,001 MiB` | **`~1.26 GB`** | — |
 | `256K` `IQ4_NL` + `-ictk q8_0` *(optional)* | `5760 MiB` | `126.6 tok/s` | `54.19 tok/s` | `10,935 MiB` | `~1.32 GB` | — |
 
-> **Auto-enabled in `make cli` / `make web` / `make full`:** [scripts/run_safe.py](scripts/run_safe.py) automatically uses **ClassLRU-first (`--n-cpu-moe 40`)**, picks the validated KV precision (`IQ4_NL` on `<= 8.5 GB` vs. `F16`/`Q8_0` on `12 GB+`), and budgets `--moe-cache-mib <auto> --moe-cache-policy classlru --moe-cache-cpu-share 0.92` from live free VRAM while preserving display headroom.
+> **Auto-enabled in `make cli` / `make web` / `make full` / `make server`:** [scripts/run_safe.py](scripts/run_safe.py) automatically selects **mainline `llama.cpp` + `-ub 2048 -b 2048` on Ampere+ (`SM >= 8.0`)** (or `ik_llama.cpp` + `-ictk q8_0` on Turing `SM 7.5`; override anytime via `ENGINE=ik_llama.cpp`), uses **ClassLRU-first (`--n-cpu-moe 40`)**, picks validated KV precision (`IQ4_NL` on `<= 8.5 GB` vs. `F16`/`Q8_0` on `12 GB+`), and budgets `--moe-cache-mib <auto> --moe-cache-cpu-share 0.92` from live free VRAM while preserving display headroom.
+
+### Tier 1C — Mainline `llama.cpp` vs. `ik_llama.cpp` A/B on RTX 3060 12 GB (`SM 8.6`)
+
+| Engine & Config (`128K Q8_0`, `UD-IQ4_XS`) | Warm `TG=512` | `32K` Prefill | `32K` Filled Decode | LCP Prefix Cache Hit | Peak VRAM |
+| :--- | :---: | ---: | ---: | :---: | ---: |
+| `ik_llama.cpp` (`6144 MiB`, `cs=0.92`, default `-ub`) | `62.8 tok/s` | `288.3 tok/s` | `51.1 tok/s` | `0%` | `11,021 MiB` |
+| `llama.cpp` mainline (`5632 MiB`, `cs=0.92`, default `-ub`) | `62.5 tok/s` | `449.6 tok/s` | **`52.7 tok/s`** | **`98.4%`** *(32,329/32,845)* | `10,509 MiB` |
+| `llama.cpp` mainline (`--moe-cache-fit`, `-ub 8192`, `cs=0.00`) | `57.9 tok/s` | **`1,572.7 tok/s`** | `44.9 tok/s` | `75.1%` | `11,032 MiB` |
+| Matched `-ub 2048` (`5120 MiB`, `cs=0.92`) — `ik_llama.cpp` | — | `778.1 tok/s` | `47.3 tok/s` | `0%` | `11,502 MiB` |
+| **Matched `-ub 2048` (`5120 MiB`, `cs=0.92`) — `llama.cpp` mainline** | — | **`884.1 tok/s`** *(+13.6%)* | **`50.6 tok/s`** *(+7.0%)* | **`93.8%`** *(30,761/32,809)* | **`10,252 MiB`** *(-1.25 GB!)* |
+
+### Real Filled-Context Degradation Curve (`4K → 197K` Tokens in `256K Q8_0`) & Coding Benchmark
+
+Measured live on the RTX 3060 12 GB (`mainline llama.cpp`, `-c 262144 -ctk q8_0 -ctv q8_0 -ub 2048 -b 2048 --moe-cache-mib 3584 --moe-cache-cpu-share 0.92`) using `make context-curve` and `make quality-code` ([scripts/coding_eval.py](scripts/coding_eval.py)):
+
+| Filled Context (`target → real`) | Prefill | **Decode (KV Filled)** | Speed Retention | Prefix Cache Hit | Executable Code Test | Recall / Hallucination | Peak VRAM |
+| :--- | ---: | ---: | :---: | ---: | :---: | :---: | ---: |
+| **4K** (`4,174 tok`) | `790.6 tok/s` | **`49.0 tok/s`** | `100.0%` | `2,126` | **PASS** | **OK** | `10,802 MiB` |
+| **32K** (`32,845 tok`) | `950.7 tok/s` | **`48.9 tok/s`** | `99.9%` | `30,797` | **PASS** | **OK** | `10,802 MiB` |
+| **64K** (`65,772 tok`) | `946.6 tok/s` | **`47.9 tok/s`** | `97.8%` | `63,724` | **PASS** | **OK** | `10,802 MiB` |
+| **128K** (`131,511 tok`) | `923.4 tok/s` | **`45.8 tok/s`** | `93.5%` | `129,463` | **PASS** | **OK** | `10,830 MiB` |
+| **192K** (`197,259 tok`) | **`893.8 tok/s`** | **`43.3 tok/s`** | **`88.4%`** | **`195,211` (99.0%)** | **PASS** | **OK** | `10,830 MiB` |
+
+- **Execution-Verified Coding Suite (`make quality-code`, 8 adversarial Python tasks graded by hidden unit tests in isolated `python3 -I` subprocesses):** **`7/8 (87.5%)`** at **`59.1 tok/s`** avg decode (`Thinking=OFF`, `10,740 MiB` peak VRAM) — passes TTL-LRU cache, AppSec fix (SQLi + IDOR + LIKE escaping + `hmac.compare_digest`), lexicographical toposort with cycle detection, RFC-4180 CSV parser without `csv`, Token Bucket limiter, atomic RFC 6902 JSON Patch (`~01`, strict `bool != int`), and sliding-window log spike detector; misses 1 edge case on exact-cent late fees (`code-reconciler-cents`).
+- **Want full multi-turn agentic sandboxing inside OpenCode?** Check out Fabio Akita's open-source coding agent benchmark ([akitaonrails/llm-opensource-benchmark](https://github.com/akitaonrails/llm-opensource-benchmark), `quality_canary` & `hard_canary` with `bwrap` + `socat`), which also benchmarks `Qwen4-35B-A3B` on mainline `llama.cpp`.
 
 ### Side-by-Side VRAM Budget: 6 GB vs. 12 GB
 
@@ -265,14 +292,20 @@ make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
 
 ### Using with OpenCode (or any OpenAI-compatible coding agent)
 
-`make server` exposes an OpenAI-compatible API at `http://127.0.0.1:8080/v1` with `--jinja` (verified live multi-turn `tool_calls` at **~33 tok/s**, **4.5 GB VRAM**, **27 GB RAM free**) and a clean `--alias qwen4-35b-a3b`.
+`make server` exposes an OpenAI-compatible API at `http://127.0.0.1:8080/v1` with `--jinja` (verified live multi-turn `tool_calls`, **94–99% LCP prefix-cache reuse** on mainline `llama.cpp`) and a clean `--alias qwen4-35b-a3b`.
 
-1. Start the local API server (`128K + ClassLRU` or `256K`):
+1. Start the local API server (`128K` or `256K` — on RTX 3060 12 GB, `256K` holds **49.0 → 43.3 tok/s** even at **197K filled tokens**):
    ```bash
-   make server      # 128K + ClassLRU (~37-39 tok/s)
-   # or: make server-big   (256K in 6 GB VRAM, ~31.5 tok/s)
+   make server      # 128K + ClassLRU (~53-62 tok/s on RTX 3060 / ~37-39 tok/s on 1660S)
+   # or: make server-big   (256K pure Q8_0 on 12 GB / IQ4_NL on 6 GB)
    ```
-2. Copy [opencode.example.json](opencode.example.json) to `~/.config/opencode/opencode.json` (or your project root as `opencode.json`; bump `"context": 262144` if using `make server-big`) and run `opencode`.
+2. Copy [opencode.example.json](opencode.example.json) to `~/.config/opencode/opencode.json` (already hardened with `"share": "disabled"`, `"update": "disable"`, `"websearch": false`, and strict deny-all `policies` allowing only `qwen4-local`), and optionally export in your shell for zero startup network calls:
+   ```bash
+   export OPENCODE_DISABLE_MODELS_FETCH=1
+   export OPENCODE_DISABLE_AUTOUPDATE=1
+   export OPENCODE_DISABLE_SHARE=1
+   ```
+   *(Lightweight alternatives that pair cleanly with the same `http://127.0.0.1:8080/v1` endpoint: **Pi (`pi-coding-agent`)**, **Crush**, **Aider**, **Qwen Code**, or **Kilo Code**.)*
 
 ---
 
@@ -287,7 +320,7 @@ make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
 | `make big-ctx` / `make fast-ctx` | One-command chat shortcuts: **256K** in VRAM (`iq4_nl + -ictk q8_0`, ~31.5 tok/s) or **32K** with max ClassLRU (~40–41 tok/s). |
 | `make web` | Starts the guardrail-protected server (auto-avoiding busy ports) and opens the Web UI. |
 | `make full` | Launches both the browser Web UI and the terminal TUI against the same local server. |
-| `make server` / `make server-big` | Runs the OpenAI-compatible local API (`127.0.0.1:8080/v1`, `--jinja`, `--alias qwen4-35b-a3b`) — ready for OpenCode, Cline, or Aider (`server-big` = 256K). |
+| `make server` / `make server-big` | Runs the OpenAI-compatible local API (`127.0.0.1:8080/v1`, `--jinja`, `--alias qwen4-35b-a3b`; override engine with `ENGINE=ik_llama.cpp\|llama.cpp`) — ready for OpenCode, Pi, Crush, or Aider (`server-big` = 256K). |
 | `make tray` / `make tray-install` | Opens the native Ubuntu/GNOME top-bar Glass Control Center (ON/OFF switch, 32K–256K presets, live VRAM/RAM) and optionally enables login autostart. |
 | `make download` | Downloads the configured Qwen4 quant, or any GGUF with `REPO=<org/repo> FILE=<file.gguf>`. |
 | `make download-cyber-lora` | Downloads the optional 71 MB `Qwen4-35B-A3B-Cyber` LoRA into `models/lora/` and verifies its official `SHA256SUMS`. |
@@ -298,6 +331,8 @@ make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
 | `make dry` | Prints the exact safe command and explains every flag without launching anything. |
 | `make bench` | Runs the cgroup-protected reproducible benchmark (`prefill`, `decode`, VRAM, RAM). |
 | `make quality` / `make quality-long` | Runs the 8-prompt fast suite (`eval/prompts.json`) or the 6-probe long-context degradation suite (`LONG_TOKENS=16384\|65536`). |
+| `make quality-code` | Runs 8 adversarial Python coding tasks graded by real isolated `python3 -I` hidden unit-test execution (`THINK=on` optional). |
+| `make context-curve` | Fills context progressively (`4K → 32K → 64K → 128K → 192K`) and measures prefill, filled-KV decode retention, executable code pass rate, and hallucinations. |
 | `make quality-cyber` | Runs the golden A/B test (LoRA OFF vs. ON + strict JSON sanity) via `/lora-adapters` and restores the original scale. |
 | `make roofline` | Compiles and runs the SM 7.5 CUDA/DDR4/NVMe roofline micro-benchmark ([engine/poc/roofline_bench.cu](engine/poc/roofline_bench.cu)). Linux + NVIDIA only. |
 | `make compare` | Prints a Markdown comparison table across benchmark JSON runs in `results/`. |
@@ -321,6 +356,7 @@ qwen4-turing-lab/
 │   ├── tray_app.py                 # Native Ubuntu/GNOME Glass Control Center & top-bar ON/OFF tray
 │   ├── bench_baseline.py           # Reproducible protected benchmark runner
 │   ├── quality_eval.py             # Deterministic short + long-context degradation evaluator
+│   ├── coding_eval.py              # Execution-verified 8-task coding bench + 4K-192K filled-context curve
 │   ├── cyber_eval.py               # Golden A/B validator for Cybersec Mode LoRA (OFF vs ON + JSON sanity)
 │   ├── long_context_suite.py       # 6-probe non-repetitive haystack generator (16K–64K+ tokens)
 │   └── compare_runs.py             # Markdown benchmark comparison generator
@@ -349,7 +385,8 @@ qwen4-turing-lab/
 - [x] **Phase 3 (KV & QSA Indexer):** Auto `iq4_nl` KV + `-ictk q8_0` indexer ([docs/KV_CACHE_EXPLORATION.md](docs/KV_CACHE_EXPLORATION.md)) — cuts 128K KV from **1827 → 997 MiB**, re-enabling ClassLRU at 128K (**37.9–39.3 tok/s**), unlocking **256K in 6 GB VRAM (31.5 tok/s)**, validated **6/6 (100%)** at **66.1K tokens** (`make quality-long`)
 - [x] **Cross-platform & Generic GGUFs:** macOS Apple Silicon support (mainline `llama.cpp` + Metal, unified-memory budgeting, SSD Engram via `--load-mode mmap --lazy-mode on`), generic GGUF launcher (`make download REPO=... FILE=...`), and `make list-models` / `make clean-models`
 - [x] **Dual-GPU Ampere SM 8.6 & PCIe 4.0 Calibration:** Transparent ClassLRU-first VRAM budgeting (6 GB–16 GB), `make rebuild` + `.built_cuda_arch` mismatch detection, empirical RTX 3060 12 GB validation (**54.6–56.0 tok/s** decode, **52.0 tok/s at 256K pure `Q8_0`**, **277 tok/s 66K prefill**, **8/8 + 6/6 @ 66.1K** quality)
-- [ ] **Future Experiments:** Async NVMe Engram prefetch (`io_uring`) & speculative drafting (`DFlash2` / MTP head) evaluation
+- [x] **Mainline `llama.cpp` Auto-Selection (Ampere+ `SM >= 8.0`) + Coding & 197K Filled-Context Suite:** Empirical A/B winner on SM 8.6 (**884–1,572 tok/s** prefill, **62.5 tok/s** warm decode, **-1.25 GB VRAM**, **94–99% LCP prefix cache**), **49.0 → 43.3 tok/s** up to **197,259 real filled tokens** (5/5 executable code PASS), `make quality-code` (**7/8 = 87.5%**), and hardened offline OpenCode v2 defaults
+- [ ] **Future Experiments:** Async NVMe Engram prefetch (`io_uring`) & speculative drafting (`DFlash2`) evaluation
 
 ---
 

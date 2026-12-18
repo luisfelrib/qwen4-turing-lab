@@ -129,3 +129,41 @@ Pinning 14 layers statically wastes VRAM on cold experts in layers `0..13` while
 | `--spec-type ngram-mod:n_max=4,n_min=2,ngram_size_n=8` | `3584 MiB` | `158.6 tok/s` | `47.89 tok/s` *(-3.2%)* | `10,369 MiB` | **8/8** |
 
 **Verdict:** Even with an impressive **82.6% MTP token acceptance rate**, verifying 2 tokens in parallel on CPU-offloaded MoE reads nearly 2× as many distinct experts from DDR4 and steals `~1.4 GB` of VRAM from ClassLRU (MTP head + MTP KV + recurrent checkpoints) — yielding only **+2.4%** net decode gain while tightening VRAM margin. We keep speculative decoding **OFF by default** and reserve that VRAM for ClassLRU.
+
+---
+
+## 6. Mainline `llama.cpp` vs. `ik_llama.cpp` A/B on Ampere SM 8.6 (Dec 2026)
+
+With mainline `ggml-org/llama.cpp` (`3ea58b1`) merging native ClassLRU (`--moe-cache-mib`, `--moe-cache-cpu-share`, `--moe-cache-fit`), lazy NVMe Engram reading (`--load-mode mmap --lazy-mode on`), and CUDA optimizations for Qwen4's sparse `Q8_0` attention (QSA), we ran a controlled cgroup-protected A/B on the exact same **RTX 3060 12 GB + Ryzen 5 5600X + 32 GB DDR4** host (`UD-IQ4_XS`):
+
+### A. Head-to-Head Engine Comparison (`128K Q8_0`)
+
+| Configuration (`128K Q8_0`, `UD-IQ4_XS`) | Warm `TG=512` | `32K` Prefill | `32K` Filled Decode | LCP Prefix Cache Hit | Peak VRAM |
+| :--- | :---: | ---: | ---: | :---: | ---: |
+| `ik_llama.cpp` (`6144 MiB`, `cs=0.92`, default `-ub`) | `62.8 tok/s` | `288.3 tok/s` | `51.1 tok/s` | `0` | `11,021 MiB` |
+| `llama.cpp` mainline (`5632 MiB`, `cs=0.92`, default `-ub`) | `62.5 tok/s` | `449.6 tok/s` | **`52.7 tok/s`** | **`32,329 / 32,845` (98.4%)** | `10,509 MiB` |
+| `llama.cpp` mainline (`--moe-cache-fit`, `-ub 8192`, `cs=0.00`) | `57.9 tok/s` | **`1,572.7 tok/s`** | `44.9 tok/s` | `24,653 / 32,845` | `11,032 MiB` |
+| Matched `-ub 2048 -b 2048` (`5120 MiB`, `cs=0.92`) — `ik_llama.cpp` | — | `778.1 tok/s` | `47.3 tok/s` | `0` | `11,502 MiB` |
+| **Matched `-ub 2048 -b 2048` (`5120 MiB`, `cs=0.92`) — `llama.cpp` mainline** | — | **`884.1 tok/s`** *(+13.6%)* | **`50.6 tok/s`** *(+7.0%)* | **`30,761 / 32,809` (93.8%)** | **`10,252 MiB`** *(-1.25 GB!)* |
+
+**Why `-ub 2048 -b 2048` + `cs=0.92` is the sweet spot:** large micro-batches amortize CPU-offloaded MoE expert reads from DDR4 across 2,048 tokens at once (delivering **3×+ prefill** vs. default `-ub 512`), while costing only `~0.65 GiB` of compute VRAM (vs. `2.78 GiB` at `-ub 8192`) and preserving `cs=0.92` for fast ClassLRU decode.
+
+### B. Filled-Context Speed Retention & Hallucination Curve (`4K → 197K` in `256K Q8_0`)
+
+Measured live via `make context-curve` ([scripts/coding_eval.py](../scripts/coding_eval.py)) on mainline `llama.cpp` (`-c 262144 -ctk q8_0 -ctv q8_0 -ub 2048 -b 2048 --moe-cache-mib 3584 --moe-cache-cpu-share 0.92`):
+
+| Filled Context (`target → real`) | Prefill | **Decode (KV Filled)** | Retention vs 4K | Prefix Cache Hit | Executable Code | Recall / Hallucination | Peak VRAM |
+| :--- | ---: | ---: | :---: | ---: | :---: | :---: | ---: |
+| **4K** (`4,174 tok`) | `790.6 tok/s` | **`49.0 tok/s`** | `100.0%` | `2,126` | **PASS** | **OK** | `10,802 MiB` |
+| **32K** (`32,845 tok`) | `950.7 tok/s` | **`48.9 tok/s`** | `99.9%` | `30,797` | **PASS** | **OK** | `10,802 MiB` |
+| **64K** (`65,772 tok`) | `946.6 tok/s` | **`47.9 tok/s`** | `97.8%` | `63,724` | **PASS** | **OK** | `10,802 MiB` |
+| **128K** (`131,511 tok`) | `923.4 tok/s` | **`45.8 tok/s`** | `93.5%` | `129,463` | **PASS** | **OK** | `10,830 MiB` |
+| **192K** (`197,259 tok`) | **`893.8 tok/s`** | **`43.3 tok/s`** | **`88.4%`** | **`195,211` (99.0%)** | **PASS** | **OK** | `10,830 MiB` |
+
+### C. Execution-Verified Coding Suite (`make quality-code`)
+
+Across 8 adversarial Python engineering tasks graded by isolated hidden unit tests (`python3 -I`, `Thinking=OFF`, 128K `Q8_0`):
+- **Score: `7/8` (87.5%)** | **Avg Decode: `59.12 tok/s`** | **Peak VRAM: `10,740 MiB`** (~110s total).
+- Passed on first shot: `code-lru-ttl`, `code-security-audit` (SQLi + IDOR + LIKE escape + `hmac.compare_digest`), `code-toposort-cycle`, `code-csv-stream` (RFC-4180 without `csv`), `code-rate-limiter`, `code-json-patch` (atomic RFC 6902 + `~01` + `True != 1`), and `code-log-window`; failed 1 late-fee edge case in `code-reconciler-cents`.
+
+**Architecture Decision:** `scripts/run_safe.py` and `scripts/setup_wizard.py` now automatically select **mainline `llama.cpp` + `-ub 2048 -b 2048`** on **Ampere+ (`SM >= 8.0`)** and macOS Metal, while retaining **`ik_llama.cpp` + SM 7.5 patch + `-ictk q8_0`** on Turing (`SM 7.5`) / 6 GB GPUs (with `--engine` / `ENGINE=` override always available).

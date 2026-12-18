@@ -523,13 +523,21 @@ def build_ctx_options(
     return opts, default_idx
 
 
-def engine_name() -> str:
-    """macOS -> llama.cpp mainline (Metal); Linux -> ik_llama.cpp (CUDA/CPU, patch SM 7.5)."""
-    return "llama.cpp" if pu.is_macos() else "ik_llama.cpp"
+def engine_name(cuda_arch: Optional[str] = None) -> str:
+    """macOS/Metal ou Linux CUDA SM >= 8.0 (Ampere+) -> llama.cpp mainline; Turing SM 7.5/CPU -> ik_llama.cpp."""
+    if pu.is_macos() or cuda_arch == "metal":
+        return "llama.cpp"
+    if cuda_arch and cuda_arch not in ("cpu", "metal"):
+        try:
+            if int(cuda_arch) >= 80:
+                return "llama.cpp"
+        except ValueError:
+            pass
+    return "ik_llama.cpp"
 
 
-def is_engine_built() -> bool:
-    bin_path = Path(f"third_party/{engine_name()}/build/bin/llama-server")
+def is_engine_built(cuda_arch: Optional[str] = None) -> bool:
+    bin_path = Path(f"third_party/{engine_name(cuda_arch)}/build/bin/llama-server")
     return bin_path.exists() and os.access(bin_path, os.X_OK)
 
 
@@ -624,10 +632,12 @@ def run_build_step(cuda_arch: str, stepper_block: str = "") -> bool:
     Path("third_party").mkdir(parents=True, exist_ok=True)
     Path("results").mkdir(parents=True, exist_ok=True)
     build_log_path = Path("results/_build.log")
-    engine = "llama.cpp" if is_metal else "ik_llama.cpp"
+    engine = engine_name("metal" if is_metal else cuda_arch)
     repo_dir = Path(f"third_party/{engine}")
     repo_url = (
-        "https://github.com/ggml-org/llama.cpp.git" if is_metal else "https://github.com/ikawrakow/ik_llama.cpp.git"
+        "https://github.com/ggml-org/llama.cpp.git"
+        if engine == "llama.cpp"
+        else "https://github.com/ikawrakow/ik_llama.cpp.git"
     )
 
     def draw_build_panel(stage: str, pct: int, detail: str) -> None:
@@ -672,7 +682,7 @@ def run_build_step(cuda_arch: str, stepper_block: str = "") -> bool:
                 return False
 
         patch = Path("patches/ik_llama_sm75_bf16.patch").resolve()
-        if (not is_metal) and patch.exists():
+        if engine == "ik_llama.cpp" and (not is_metal) and patch.exists():
             chk = subprocess.run(["git", "-C", str(repo_dir), "apply", "--check", str(patch)], stderr=subprocess.DEVNULL)
             if chk.returncode == 0:
                 draw_build_panel(
@@ -710,6 +720,13 @@ def run_build_step(cuda_arch: str, stepper_block: str = "") -> bool:
             cmake_cmd.append("-DGGML_CUDA=OFF")
         else:
             cmake_cmd.extend(["-DGGML_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}"])
+            if engine == "llama.cpp":
+                # Evita erro de headers AMX do GCC 12 com nvcc CUDA 12.0 (Ubuntu 24.04) em internal-ops.cu
+                cmake_cmd.extend([
+                    "-DLLAMA_BUILD_TESTS=OFF",
+                    "-DLLAMA_BUILD_EXAMPLES=OFF",
+                    "-DCMAKE_CUDA_FLAGS=-D_AMXTILEINTRIN_H_INCLUDED -D_AMXINT8INTRIN_H_INCLUDED -D_AMXBF16INTRIN_H_INCLUDED",
+                ])
 
         draw_build_panel(
             "Configurando CMake (Metal)" if is_metal else f"Configurando CMake (CUDA_ARCH={cuda_arch})", 8, " ".join(cmake_cmd[:6]) + " ...")
@@ -719,6 +736,7 @@ def run_build_step(cuda_arch: str, stepper_block: str = "") -> bool:
             return False
 
         jobs = str(os.cpu_count() or 4)
+        build_targets = ["llama-server", "llama-cli"] if engine == "llama.cpp" else ["llama-server", "llama-cli", "llama-bench"]
         build_cmd = [
             "cmake",
             "--build",
@@ -727,9 +745,7 @@ def run_build_step(cuda_arch: str, stepper_block: str = "") -> bool:
             "Release",
             f"-j{jobs}",
             "--target",
-            "llama-server",
-            "llama-cli",
-            "llama-bench",
+            *build_targets,
         ]
         draw_build_panel(f"Compilando binarios (-j{jobs})", 10, "Aguardando clang/Metal..." if is_metal else "Aguardando nvcc/g++...")
         proc = subprocess.Popen(build_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
@@ -843,12 +859,13 @@ def main() -> int:
 
     if args.rebuild_only:
         target_arch = str(base_profile.get("recommended_cuda_arch", "cpu"))
-        print(f"[INFO] Recompilando {engine_name()} para {gpu.name} (target={target_arch})...")
+        eng_target = engine_name(target_arch)
+        print(f"[INFO] Recompilando {eng_target} para {gpu.name} (target={target_arch})...")
         ok = run_build_step(target_arch)
         if not ok:
             return 1
         save_hardware_profile(base_profile, PROFILE_PATH)
-        print(f"{C_GREEN}[OK] {engine_name()} recompilado com sucesso (target={target_arch}).{C_RESET}")
+        print(f"{C_GREEN}[OK] {eng_target} recompilado com sucesso (target={target_arch}).{C_RESET}")
         return 0
 
     steps = ["Hardware", "Quant", "Contexto", "RAM"] if args.config_only else ["Hardware", "Quant", "Contexto", "RAM", "Instalar"]
@@ -856,6 +873,8 @@ def main() -> int:
     try:
         # ── Passo 1: Hardware ──────────────────────────────────────────────
         dep_badges, missing_apt = format_apt_missing(gpu.detected, tools)
+        target_arch_preview = str(base_profile.get("recommended_cuda_arch", "cpu"))
+        eng_preview = engine_name(target_arch_preview)
         hw_lines = [
             f"{C_CYAN}GPU  :{C_RESET} {gpu.name} | {gpu.vram_free_gb:.2f}/{gpu.vram_gb:.2f} GB livres | SM {gpu.compute_cap}"
             if gpu.detected
@@ -864,9 +883,9 @@ def main() -> int:
             f"{C_CYAN}RAM  :{C_RESET} {mem.ram_available_gb:.1f}/{mem.ram_total_gb:.1f} GB livres",
             f"{C_CYAN}Disco:{C_RESET} {storage.free_gb:.1f} GB livres ({storage.storage_class})",
             f"{C_CYAN}Deps :{C_RESET} {'  '.join(dep_badges)}",
-            f"{C_CYAN}Build:{C_RESET} {f'{C_GREEN}✓ {engine_name()} pronto{C_RESET}' if is_engine_built() else f'{C_YELLOW}○ {engine_name()} ainda nao compilado{C_RESET}'}",
+            f"{C_CYAN}Build:{C_RESET} {f'{C_GREEN}✓ {eng_preview} pronto{C_RESET}' if is_engine_built(target_arch_preview) else f'{C_YELLOW}○ {eng_preview} ainda nao compilado{C_RESET}'}",
         ]
-        if missing_apt and not is_engine_built():
+        if missing_apt and not is_engine_built(target_arch_preview):
             hw_lines.append(f"{C_YELLOW}Instale:{C_RESET} {pu.install_hint(missing_apt)}")
         if has_existing:
             hw_lines.append(
@@ -1012,10 +1031,10 @@ def main() -> int:
         # ── Passo 5: Build & Download ──────────────────────────────────────
         from run_safe import detect_built_cuda_arch  # noqa: E402
 
-        built = is_engine_built()
-        downloaded = is_model_downloaded(chosen_quant)
         cuda_arch_str = profile["recommended_cuda_arch"]
-        eng = engine_name()
+        eng = engine_name(cuda_arch_str)
+        built = is_engine_built(cuda_arch_str)
+        downloaded = is_model_downloaded(chosen_quant)
         built_arch = detect_built_cuda_arch(Path(f"third_party/{eng}")) if built else None
         arch_mismatch = bool(
             built

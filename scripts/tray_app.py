@@ -241,10 +241,25 @@ def check_tray_vram_preflight(gpu: Any, ctx_val: int, lang: str = "en") -> Tuple
         return True, ""
     if str(SCRIPT_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPT_DIR))
-    from run_safe import QWEN4_TOTAL_LAYERS, VRAM_BLOCK_MARGIN_GB, check_vram_fit  # noqa: E402
+    from run_safe import (  # noqa: E402
+        QWEN4_TOTAL_LAYERS,
+        VRAM_BLOCK_MARGIN_GB,
+        check_vram_fit,
+        preferred_engine_for_gpu,
+        resolve_ubatch_size,
+    )
 
+    pref_engine = preferred_engine_for_gpu(gpu)
+    has_ictk = pref_engine == "ik_llama.cpp"
+    ubatch_size = resolve_ubatch_size(gpu, pref_engine, qwen4=True)
     status, req_gb, _spare_gb, _msg = check_vram_fit(
-        gpu, ctx_val, kv_profile="auto", n_cpu_moe=QWEN4_TOTAL_LAYERS, qwen4=True
+        gpu,
+        ctx_val,
+        kv_profile="auto",
+        n_cpu_moe=QWEN4_TOTAL_LAYERS,
+        qwen4=True,
+        has_ictk=has_ictk,
+        ubatch_size=ubatch_size,
     )
     if status != "block":
         return True, ""
@@ -257,7 +272,13 @@ def check_tray_vram_preflight(gpu: Any, ctx_val: int, lang: str = "en") -> Tuple
         if cand >= ctx_val:
             continue
         c_status, _, _, _ = check_vram_fit(
-            gpu, cand, kv_profile="auto", n_cpu_moe=QWEN4_TOTAL_LAYERS, qwen4=True
+            gpu,
+            cand,
+            kv_profile="auto",
+            n_cpu_moe=QWEN4_TOTAL_LAYERS,
+            qwen4=True,
+            has_ictk=has_ictk,
+            ubatch_size=ubatch_size,
         )
         if c_status != "block":
             suggested = f"{cand // 1024}K"

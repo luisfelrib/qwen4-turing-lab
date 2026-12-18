@@ -76,10 +76,21 @@ Com **12 GB de VRAM** (`> 8.5 GB`), [scripts/run_safe.py](../scripts/run_safe.py
 | **`q8_0/q8_0` + `-ictk q8_0`** *(auto)* | **256K** | `4480 MiB` | `131.9 tok/s` | **52.04 tok/s** | `11,001 MiB` | — |
 | `iq4_nl/iq4_nl` + `-ictk q8_0` *(opcional)* | 256K | `5760 MiB` | `126.6 tok/s` | 54.19 tok/s | `10,935 MiB` | — |
 
-Em 256K na RTX 3060, trocar `Q8_0` por `IQ4_NL` ganha apenas `+4.1%` no decode (`52.04 → 54.19 tok/s`), por isso o perfil automatico mantem **`Q8_0` puro** em `128K` e `256K` com **>1.1 GB livres** pro monitor mesmo durante o prefill de **66.1K tokens** (`11,126 MiB` de pico real).
+Em 256K na RTX 3060, trocar `Q8_0` por `IQ4_NL` ganha apenas `+4.1%` no decode (`52.04 → 54.19 tok/s`), por isso o perfil automatico mantem **`Q8_0` puro** em `128K` e `256K` com **>1.1 GB livres** pro monitor mesmo durante o prefill de **197K tokens** (`10,830 MiB` de pico real no mainline `llama.cpp`).
+
+### Curva real de contexto cheio (`4K → 197K` em `256K Q8_0`, mainline `llama.cpp` + `-ub 2048`)
+
+| Contexto preenchido (`alvo → real`) | Prefill | Decode (KV cheio) | Retencao vs 4K | Prefix Cache Hit | Codigo executavel | Recall | Pico VRAM |
+| :--- | ---: | ---: | :---: | ---: | :---: | :---: | ---: |
+| **4K** (`4,174 tok`) | `790.6 tok/s` | **`49.0 tok/s`** | `100.0%` | `2,126` | **PASS** | **OK** | `10,802 MiB` |
+| **32K** (`32,845 tok`) | `950.7 tok/s` | **`48.9 tok/s`** | `99.9%` | `30,797` | **PASS** | **OK** | `10,802 MiB` |
+| **64K** (`65,772 tok`) | `946.6 tok/s` | **`47.9 tok/s`** | `97.8%` | `63,724` | **PASS** | **OK** | `10,802 MiB` |
+| **128K** (`131,511 tok`) | `923.4 tok/s` | **`45.8 tok/s`** | `93.5%` | `129,463` | **PASS** | **OK** | `10,830 MiB` |
+| **192K** (`197,259 tok`) | **`893.8 tok/s`** | **`43.3 tok/s`** | **`88.4%`** | **`195,211` (99.0%)** | **PASS** | **OK** | `10,830 MiB` |
 
 ### Atalhos no dia a dia
 - `make cli` — sobe com o contexto padrao salvo no `make config` / `/config`
 - `make big-ctx` — sobe direto em **256K** no melhor combo validado (sem alterar o padrao salvo)
 - `make fast-ctx` — sobe direto em **32K** com ClassLRU maximo (sem alterar o padrao salvo)
 - `make quality-long LONG_TOKENS=16384` *(ou `65536`)* — testa degradacao em contexto longo
+- `make quality-code` / `make context-curve` — roda 8 tarefas de coding executaveis e mede curva real de contexto cheio (`4K → 192K`)

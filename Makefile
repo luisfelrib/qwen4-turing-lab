@@ -6,12 +6,16 @@ FILE ?=
 CTX ?= 0
 KV_PROFILE ?=
 CYBER ?= off
+ENGINE ?= auto
 PORT ?= 0
 LABEL ?= baseline-ik-llama
 API_URL ?= http://127.0.0.1:8080/v1/chat/completions
 BASE_URL ?=
 QUALITY_MODE ?= short
 LONG_TOKENS ?= 16384
+CHECKPOINTS ?= 4096,32768,65536,131072,196608
+DECODE_TOKENS ?= 256
+THINK ?= off
 NGL ?= 99
 NCMOE ?= 40
 MOE_CACHE ?= -1
@@ -25,7 +29,7 @@ NAME ?=
 YES ?= 0
 PROFILE_FILE := results/.hardware_profile.json
 
-.PHONY: help setup install rebuild install-hooks config download download-cyber-lora download-cyber-merged doctor doctor-json estimate dry server server-big tray tray-install tray-uninstall cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all quality-cyber roofline compare privacy-check clean list-models clean-models
+.PHONY: help setup install rebuild install-hooks config download download-cyber-lora download-cyber-merged doctor doctor-json estimate dry server server-big tray tray-install tray-uninstall cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all quality-cyber quality-code context-curve roofline compare privacy-check clean list-models clean-models
 
 help:
 	@echo ""
@@ -63,6 +67,8 @@ help:
 	@echo "  make quality-long      Suite de contexto longo (~$(LONG_TOKENS) tokens: recall, distratores K, temporal, multi-hop V, code)"
 	@echo "  make quality-all       Roda suite rapida (8) + contexto longo (6) na mesma execucao"
 	@echo "  make quality-cyber     Teste golden A/B (OFF vs ON) do Cybersec LoRA via /lora-adapters"
+	@echo "  make quality-code      Suite de 8 tarefas de coding com execucao real de testes unitarios ocultos"
+	@echo "  make context-curve     Curva de contexto cheio (4K->192K): queda de decode, codigo executavel e alucinacao"
 	@echo "  make roofline          Compila e roda o micro-benchmark CUDA/DDR4/NVMe (Fase 2 PoC, so Linux+NVIDIA)"
 	@echo "  make compare           Compara JSONs de benchmark em results/ lado a lado"
 	@echo "  make install-hooks     Ativa Git hooks (pre-commit/commit-msg/pre-push) de privacidade e sintaxe"
@@ -97,7 +103,7 @@ estimate:
 	@$(PYTHON) scripts/doctor.py --mode estimate
 
 dry:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --cyber-mode "$(CYBER)" --dry-run
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --cyber-mode "$(CYBER)" --engine "$(ENGINE)" --dry-run
 
 download-cyber-lora:
 	@mkdir -p models/lora
@@ -140,10 +146,10 @@ download:
 	fi
 
 server:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --cyber-mode "$(CYBER)"
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --cyber-mode "$(CYBER)" --engine "$(ENGINE)"
 
 server-big:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx 262144 --kv-profile auto --cyber-mode "$(CYBER)"
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx 262144 --kv-profile auto --cyber-mode "$(CYBER)" --engine "$(ENGINE)"
 
 tray:
 	@setsid -f $(PYTHON) scripts/tray_app.py --show </dev/null >/dev/null 2>&1
@@ -247,6 +253,21 @@ quality-all:
 
 quality-cyber:
 	@$(PYTHON) scripts/cyber_eval.py --base-url "$(BASE_URL)"
+
+quality-code:
+	@$(PYTHON) scripts/coding_eval.py \
+		--api-url "$(API_URL)" \
+		--mode coding \
+		$(if $(filter on 1 true,$(THINK)),--think,) \
+		--label "quality-code-$(LABEL)"
+
+context-curve:
+	@$(PYTHON) scripts/coding_eval.py \
+		--api-url "$(API_URL)" \
+		--mode context-curve \
+		--checkpoints "$(CHECKPOINTS)" \
+		--decode-tokens "$(DECODE_TOKENS)" \
+		--label "context-curve-$(LABEL)"
 
 compare:
 	@$(PYTHON) scripts/compare_runs.py
