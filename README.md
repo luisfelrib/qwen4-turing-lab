@@ -219,7 +219,7 @@ make quality-cyber         # deterministic A/B golden test (OFF vs ON + strict J
 ```
 
 - **Instant hot-toggle (defaults to OFF):** enable **Cybersec Mode** before starting or toggle it live (<100 ms via `POST /lora-adapters`) from the **Glass Control Center** or **top-bar tray menu**.
-- **Honest speed tradeoff:** OFF keeps full ClassLRU speed (**~34–40 tok/s** on 1660S / **~53.4 tok/s** on RTX 3060, +0.93 MiB VRAM standby); ON runs at **~19 tok/s** (1660S) / **~22.9 tok/s** (RTX 3060) with **8/8 (100%)** quality and **3/3 A/B + JSON sanity PASS**. Want full speed permanently in Cyber mode? You can also grab the standalone ~30 GB merged GGUF (`make download REPO=sergiogmn/Qwen4-35B-A3B-Cyber-GGUF FILE=Qwen4-35B-A3B-Cyber-IQ4_XS.gguf`). Full details & A/B benchmarks: [docs/CYBERSEC_MODE.md](docs/CYBERSEC_MODE.md).
+- **Honest speed tradeoff:** OFF keeps full ClassLRU speed (**~34–40 tok/s** on 1660S / **~53.4 tok/s** on RTX 3060, +0.93 MiB VRAM standby); ON runs at **~19 tok/s** (1660S) / **~22.9 tok/s** (RTX 3060) with the 71 MB LoRA (**8/8** quality, **3/3 A/B PASS**). Want full **~49.5 tok/s** at 256K with the exact same Glass Panel toggle? Run `make download-cyber-merged` (~29.7 GiB SHA-256-verified `IQ4_XS` merged GGUF — auto-detected by `run_safe.py` and the Tray). Full details & benchmarks: [docs/CYBERSEC_MODE.md](docs/CYBERSEC_MODE.md).
 
 ---
 
@@ -291,6 +291,7 @@ make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
 | `make tray` / `make tray-install` | Opens the native Ubuntu/GNOME top-bar Glass Control Center (ON/OFF switch, 32K–256K presets, live VRAM/RAM) and optionally enables login autostart. |
 | `make download` | Downloads the configured Qwen4 quant, or any GGUF with `REPO=<org/repo> FILE=<file.gguf>`. |
 | `make download-cyber-lora` | Downloads the optional 71 MB `Qwen4-35B-A3B-Cyber` LoRA into `models/lora/` and verifies its official `SHA256SUMS`. |
+| `make download-cyber-merged` | Downloads the full 29.7 GiB `Qwen4-35B-A3B-Cyber-IQ4_XS.gguf` merged model (+ SHA-256 check) so the Cybersec Mode switch runs at full ClassLRU speed (~49.5 tok/s on RTX 3060). |
 | `make list-models` | Lists the models downloaded in `models/` and their disk usage. |
 | `make clean-models` | Deletes every model in `models/`, or just one with `NAME=<folder>`. Asks `[s/N]` first (`YES=1` skips). |
 | `make doctor` / `make estimate` | Non-interactive hardware diagnostics and quantization feasibility table. |

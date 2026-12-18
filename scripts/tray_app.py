@@ -40,6 +40,7 @@ REPO_ROOT = SCRIPT_DIR.parent
 PROFILE_PATH = REPO_ROOT / "results" / ".hardware_profile.json"
 LOG_PATH = REPO_ROOT / "results" / "_tray_server.log"
 CYBER_LORA_PATH = REPO_ROOT / "models" / "lora" / "Qwen4-35B-A3B-Cyber-LoRA.gguf"
+CYBER_MERGED_PATH = REPO_ROOT / "models" / "Qwen4-35B-A3B-Cyber-GGUF" / "Qwen4-35B-A3B-Cyber-IQ4_XS.gguf"
 LOCK_PATH = Path(f"/tmp/qwen4-turing-lab-tray-{os.getuid()}.lock")
 PID_PATH = Path(f"/tmp/qwen4-turing-lab-tray-{os.getuid()}.pid")
 ICON_DIR = Path(f"/tmp/qwen4-turing-lab-tray-icons-{os.getuid()}")
@@ -96,31 +97,69 @@ def lookup_benchmarked_speeds(gpu: Any) -> Optional[Dict[int, str]]:
     return None
 
 
-# Velocidades medidas do Cybersec LoRA (OFF -> ON via `make quality-cyber`) por GPU benchmarkada.
-BENCHMARKED_CYBER_SPEEDS: List[Tuple[str, float, float, str, str]] = [
-    ("rtx 3060", 10.0, 14.0, "~23 tok/s", "~53"),
-    ("1660 super", 5.0, 7.0, "~19 tok/s", "~36"),
+# Velocidades medidas do Cybersec Mode por GPU benchmarkada:
+# (pattern, min_vram, max_vram, lora_on_spd, stock_off_spd, merged_on_spd)
+BENCHMARKED_CYBER_SPEEDS: List[Tuple[str, float, float, str, str, str]] = [
+    ("rtx 3060", 10.0, 14.0, "~23 tok/s", "~53", "~50 tok/s"),
+    ("1660 super", 5.0, 7.0, "~19 tok/s", "~36", "~36 tok/s"),
 ]
 
 
-def lookup_benchmarked_cyber_speed(gpu: Any) -> Optional[Tuple[str, str]]:
-    """Retorna (on_speed, off_speed) se a GPU ativa tiver A/B real de Cybersec LoRA registrado."""
+def lookup_benchmarked_cyber_speed(gpu: Any) -> Optional[Tuple[str, str, str]]:
+    """Retorna (lora_on_speed, stock_off_speed, merged_on_speed) para GPUs benchmarkadas no lab."""
     if gpu is None or not getattr(gpu, "detected", False) or getattr(gpu, "backend", "") != "cuda":
         return None
     name_low = str(getattr(gpu, "name", "") or "").lower()
     vram = float(getattr(gpu, "vram_gb", 0.0) or 0.0)
-    for pattern, min_vram, max_vram, on_spd, off_spd in BENCHMARKED_CYBER_SPEEDS:
+    for pattern, min_vram, max_vram, on_spd, off_spd, merged_spd in BENCHMARKED_CYBER_SPEEDS:
         if pattern in name_low and min_vram <= vram <= max_vram:
-            return on_spd, off_spd
+            return on_spd, off_spd, merged_spd
     return None
 
 
-def build_tray_cyber_strings(gpu: Any, lang: str = "en") -> Dict[str, str]:
-    """Gera textos de aviso do Cybersec Mode coerentes com a GPU ativa (sem inventar tok/s)."""
+def build_tray_cyber_strings(gpu: Any, lang: str = "en", merged_available: bool = False) -> Dict[str, str]:
+    """Gera textos de aviso do Cybersec Mode coerentes com a GPU ativa e backend (merged vs LoRA)."""
     is_pt = str(lang).lower().startswith("pt")
     bench = lookup_benchmarked_cyber_speed(gpu)
+
+    if merged_available:
+        full_spd = bench[2] if bench is not None else ("Veloc. total" if is_pt else "Full speed")
+        if is_pt:
+            return {
+                "cyber_warn_pill": f"⚡ {full_spd}",
+                "cyber_sub_off": "AppSec / Red-team · Merged IQ4_XS",
+                "cyber_sub_on": f"⚡ Ativo · Velocidade total ({full_spd})",
+                "cyber_tooltip": (
+                    "Modo Cybersec (Qwen4-35B-A3B-Cyber-IQ4_XS merged, velocidade total).\n"
+                    "• Ao alternar com o servidor ligado, recarrega em ~2s sem overhead de LoRA.\n"
+                    "• Sempre inicia em OFF por padrao.\n"
+                    f"⚡ ClassLRU 100% ativo ({full_spd})."
+                ),
+                "menu_cyber_off": f"Modo Cybersec · [OFF] (⚡ {full_spd})",
+                "menu_cyber_on": f"Modo Cybersec · [ON] (⚡ {full_spd})",
+                "notif_cyber_on_hot": f"Trocado para Cyber IQ4_XS merged em velocidade total ({full_spd}).",
+                "notif_cyber_on_armed": f"Armado p/ proximo boot usando Cyber IQ4_XS merged ({full_spd}).",
+                "notif_cyber_off_hot": "De volta ao Qwen4 stock (velocidade total).",
+            }
+        return {
+            "cyber_warn_pill": f"⚡ {full_spd}",
+            "cyber_sub_off": "AppSec / Red-team · Merged IQ4_XS",
+            "cyber_sub_on": f"⚡ Active · Full speed ({full_spd})",
+            "cyber_tooltip": (
+                "Cybersec Mode (Qwen4-35B-A3B-Cyber-IQ4_XS merged, full speed).\n"
+                "• Toggling while running reloads cleanly in ~2s with zero LoRA overhead.\n"
+                "• Always defaults to OFF.\n"
+                f"⚡ Full ClassLRU speed ({full_spd})."
+            ),
+            "menu_cyber_off": f"Cybersec Mode · [OFF] (⚡ {full_spd})",
+            "menu_cyber_on": f"Cybersec Mode · [ON] (⚡ {full_spd})",
+            "notif_cyber_on_hot": f"Switched to merged Cyber IQ4_XS at full speed ({full_spd}).",
+            "notif_cyber_on_armed": f"Armed for next start using merged Cyber IQ4_XS ({full_spd}).",
+            "notif_cyber_off_hot": "Back to full-speed stock Qwen4.",
+        }
+
     if bench is not None:
-        on_spd, off_spd = bench
+        on_spd, off_spd, _merged_spd = bench
         if is_pt:
             return {
                 "cyber_warn_pill": f"⚠ {on_spd}",
@@ -859,7 +898,11 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
         detected_gpu_info = _detect_gpu()
     except Exception:
         detected_gpu_info = None
-    tr = {**STRINGS[active_lang], **build_tray_cyber_strings(detected_gpu_info, active_lang)}
+    has_cyber_merged = CYBER_MERGED_PATH.exists()
+    tr = {
+        **STRINGS[active_lang],
+        **build_tray_cyber_strings(detected_gpu_info, active_lang, merged_available=has_cyber_merged),
+    }
     # Instancia unica: se ja estiver rodando e passou --show, sinaliza SIGUSR1 para abrir/alternar o painel!
     lock_file = open(LOCK_PATH, "w", encoding="utf-8")
     try:
@@ -983,6 +1026,17 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
         background-color: rgba(245, 158, 11, 0.30);
         border: 1px solid rgba(251, 191, 36, 0.80);
         box-shadow: 0 0 10px rgba(245, 158, 11, 0.35);
+    }
+    .cyber-warn-badge.fast {
+        color: #67e8f9;
+        background-color: rgba(34, 211, 238, 0.14);
+        border: 1px solid rgba(34, 211, 238, 0.36);
+    }
+    .cyber-warn-badge.fast.active {
+        color: #ecfeff;
+        background-color: rgba(16, 185, 129, 0.28);
+        border: 1px solid rgba(52, 211, 153, 0.82);
+        box-shadow: 0 0 10px rgba(16, 185, 129, 0.38);
     }
     switch.cyber-switch {
         min-width: 46px;
@@ -1397,6 +1451,8 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
 
             self.lbl_cyber_warn = Gtk.Label(label=tr["cyber_warn_pill"])
             self.lbl_cyber_warn.get_style_context().add_class("cyber-warn-badge")
+            if has_cyber_merged:
+                self.lbl_cyber_warn.get_style_context().add_class("fast")
             self.lbl_cyber_warn.set_tooltip_text(tr["cyber_tooltip"])
 
             cyber_hdr.pack_start(self.lbl_cyber_title, False, False, 0)
@@ -1575,7 +1631,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             sub_ctx.remove_class("starting")
 
             ctx_k = f"{ctx // 1024}K" if ctx >= 1024 else str(ctx)
-            cyber_tag = " · Cyber ⚠" if cyber_on else ""
+            cyber_tag = (" · Cyber ⚡" if has_cyber_merged else " · Cyber ⚠") if cyber_on else ""
             if state == "on":
                 sh_ctx.add_class("is-on")
                 sub_ctx.add_class("online")
@@ -1689,7 +1745,8 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             self.state: str = "off"
             self.busy: bool = False
             self.cyber_mode: bool = False  # Default sempre OFF (preserva velocidade maxima)
-            self.cyber_available: bool = CYBER_LORA_PATH.exists()
+            self.cyber_merged: bool = CYBER_MERGED_PATH.exists()
+            self.cyber_available: bool = self.cyber_merged or CYBER_LORA_PATH.exists()
             self._syncing_toggle_menu: bool = False
             self._syncing_cyber_menu: bool = False
             self._pulse_tid: Optional[int] = None
@@ -1829,7 +1886,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
 
             temp_sfx = f" · {eff_temp}°C" if eff_temp is not None else ""
             vram_txt = f" | VRAM {vram_u:.2f}/{vram_t:.1f} GB{temp_sfx}" if (vram_u is not None and vram_t) else ""
-            cyber_tray = " | Cyber ⚠" if (self.cyber_mode and self.cyber_available) else ""
+            cyber_tray = (" | Cyber ⚡" if self.cyber_merged else " | Cyber ⚠") if (self.cyber_mode and self.cyber_available) else ""
             if state == "on":
                 self.item_status.set_label(
                     tr["tray_on"].format(ctx=self._ctx_short(), port=self.port, vram=vram_txt) + cyber_tray
@@ -1925,7 +1982,8 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
 
                 vu, vt, gtemp = get_gpu_telemetry()
                 ru, ra, rt = get_ram_usage_gb()
-                self.cyber_available = CYBER_LORA_PATH.exists()
+                self.cyber_merged = CYBER_MERGED_PATH.exists()
+                self.cyber_available = self.cyber_merged or CYBER_LORA_PATH.exists()
                 proc_alive = self.proc is not None and self.proc.poll() is None
                 health_state = probe_server_status(self.port)
                 tcp_listening = (health_state != "down") or is_tcp_port_open(self.port)
@@ -2017,8 +2075,12 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
             self._close_log()
             self.log_fp = open(LOG_PATH, "w", encoding="utf-8")
-            self.cyber_available = CYBER_LORA_PATH.exists()
-            if self.cyber_available:
+            self.cyber_merged = CYBER_MERGED_PATH.exists()
+            self.cyber_available = self.cyber_merged or CYBER_LORA_PATH.exists()
+            if self.cyber_merged:
+                # GGUF merged: ON troca direto p/ Cyber IQ4_XS em velocidade cheia; OFF roda stock puro
+                cyber_arg = "on" if self.cyber_mode else "off"
+            elif self.cyber_available:
                 cyber_arg = "on" if self.cyber_mode else "standby"
             else:
                 cyber_arg = "off"
@@ -2173,7 +2235,8 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
         def set_cyber_mode_async(self, desired: bool) -> None:
             if self.busy:
                 return
-            self.cyber_available = CYBER_LORA_PATH.exists()
+            self.cyber_merged = CYBER_MERGED_PATH.exists()
+            self.cyber_available = self.cyber_merged or CYBER_LORA_PATH.exists()
             if not self.cyber_available:
                 self.cyber_mode = False
                 vu, vt, gtemp = get_gpu_telemetry()
@@ -2197,33 +2260,36 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             if self.state not in ("on", "busy", "external", "external_busy"):
                 return
 
-            # Servidor ligado: tenta hot-toggle instantaneo via POST /lora-adapters
+            # Servidor ligado:
+            # - Com GGUF merged: reinicia limpo (~2s) para velocidade cheia sem overhead de LoRA
+            # - Com LoRA 71 MB: tenta hot-toggle instantaneo via POST /lora-adapters
             self.busy = True
 
             def worker() -> None:
-                lora_id, _cur_active = probe_lora_state(self.port, timeout_s=1.2)
-                if lora_id is not None:
-                    ok = apply_lora_scale(self.port, lora_id, 1.0 if desired else 0.0, timeout_s=3.0)
-                    self.busy = False
-                    vu2, vt2 = get_vram_usage_gb()
-                    ru2, ra2, rt2 = get_ram_usage_gb()
-                    if ok:
-                        self.cyber_mode = desired
-                        GLib.idle_add(self.apply_ui, self.state, vu2, vt2, ru2, ra2, rt2)
-                        if desired:
-                            GLib.idle_add(self.notify, tr["notif_cyber_on_title"], tr["notif_cyber_on_hot"])
+                if not self.cyber_merged:
+                    lora_id, _cur_active = probe_lora_state(self.port, timeout_s=1.2)
+                    if lora_id is not None:
+                        ok = apply_lora_scale(self.port, lora_id, 1.0 if desired else 0.0, timeout_s=3.0)
+                        self.busy = False
+                        vu2, vt2 = get_vram_usage_gb()
+                        ru2, ra2, rt2 = get_ram_usage_gb()
+                        if ok:
+                            self.cyber_mode = desired
+                            GLib.idle_add(self.apply_ui, self.state, vu2, vt2, ru2, ra2, rt2)
+                            if desired:
+                                GLib.idle_add(self.notify, tr["notif_cyber_on_title"], tr["notif_cyber_on_hot"])
+                            else:
+                                GLib.idle_add(self.notify, tr["notif_cyber_off_title"], tr["notif_cyber_off_hot"])
                         else:
-                            GLib.idle_add(self.notify, tr["notif_cyber_off_title"], tr["notif_cyber_off_hot"])
-                    else:
-                        GLib.idle_add(self.apply_ui, self.state, vu2, vt2, ru2, ra2, rt2)
-                        GLib.idle_add(
-                            self.notify,
-                            tr["notif_cyber_fail_title"],
-                            tr["notif_fail_body"].format(log=LOG_PATH.name),
-                        )
-                    return
+                            GLib.idle_add(self.apply_ui, self.state, vu2, vt2, ru2, ra2, rt2)
+                            GLib.idle_add(
+                                self.notify,
+                                tr["notif_cyber_fail_title"],
+                                tr["notif_fail_body"].format(log=LOG_PATH.name),
+                            )
+                        return
 
-                # Servidor rodando sem o LoRA armado (ex: subiu antes do download ou servidor externo)
+                # GGUF merged ou servidor rodando sem LoRA armado: reinicia limpo se gerenciado pelo tray
                 if self.state in ("on", "busy") and self.proc is not None:
                     self.cyber_mode = desired
                     GLib.idle_add(
@@ -2245,11 +2311,16 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                         self._stop_server_sync()
                         self.cyber_mode = False
                         GLib.idle_add(self.apply_ui, "off", vu2, vt2, ru2, ra2, rt2)
-                        GLib.idle_add(
-                            self.notify,
-                            tr["notif_cyber_fail_title"],
-                            tr["notif_fail_body"].format(log=LOG_PATH.name),
-                        )
+                        if self._last_block_reason:
+                            reason = self._last_block_reason
+                            GLib.idle_add(self.panel.lbl_sub.set_text, f"⚠ {tr['notif_vram_block_title']} ({self._ctx_short()})")
+                            GLib.idle_add(self.notify, tr["notif_vram_block_title"], reason)
+                        else:
+                            GLib.idle_add(
+                                self.notify,
+                                tr["notif_cyber_fail_title"],
+                                tr["notif_fail_body"].format(log=LOG_PATH.name),
+                            )
                     return
 
                 self.busy = False

@@ -454,6 +454,36 @@ class TestSlice2ArchAndUi(unittest.TestCase):
         self.assertNotIn("tok/s", s4090["cyber_warn_pill"])
         self.assertNotIn("tok/s", s4090["cyber_sub_on"])
 
+        # Merged Cyber GGUF mode: full-speed pill (no amber warning)
+        m3060 = tray_app.build_tray_cyber_strings(gpu_3060, lang="pt", merged_available=True)
+        self.assertEqual(m3060["cyber_warn_pill"], "⚡ ~50 tok/s")
+        self.assertIn("Velocidade total", m3060["cyber_sub_on"])
+        m4090 = tray_app.build_tray_cyber_strings(gpu_4090, lang="en", merged_available=True)
+        self.assertEqual(m4090["cyber_warn_pill"], "⚡ Full speed")
+
+    def test_resolve_cyber_model_and_mode_merged_vs_lora(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stock = Path(tmp) / "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+            merged = Path(tmp) / "Qwen4-35B-A3B-Cyber-IQ4_XS.gguf"
+
+            # Without merged file: keeps stock model + lora mode "on"
+            p, mode, used_merged = run_safe.resolve_cyber_model_and_mode("", "on", stock, merged)
+            self.assertEqual((p, mode, used_merged), (stock, "on", False))
+
+            # With merged file present: switches cleanly to merged GGUF + disables --lora
+            merged.write_bytes(b"GGUF")
+            p2, mode2, used_merged2 = run_safe.resolve_cyber_model_and_mode("", "on", stock, merged)
+            self.assertEqual((p2, mode2, used_merged2), (merged, "off", True))
+
+            # OFF mode still uses stock Qwen4
+            p3, mode3, used_merged3 = run_safe.resolve_cyber_model_and_mode("", "off", stock, merged)
+            self.assertEqual((p3, mode3, used_merged3), (stock, "off", False))
+
+            # Explicit --model override is never replaced
+            custom = Path(tmp) / "custom.gguf"
+            p4, mode4, used_merged4 = run_safe.resolve_cyber_model_and_mode(str(custom), "on", stock, merged)
+            self.assertEqual((p4, mode4, used_merged4), (custom, "on", False))
+
     def test_compare_runs_backwards_compat(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             old_json = Path(tmp) / "old.json"

@@ -196,6 +196,25 @@ MOE_CACHE_CPU_SHARE_PCIE4 = "0.92"  # Calibrado na RTX 3060 PCIe 4.0 (55.98 vs 5
 KV_PROFILE_CHOICES = ("auto", "iq4_nl", "q4_0", "q6_q4", "q8_0", "f16")
 CYBER_MODE_CHOICES = ("off", "standby", "on")
 CYBER_LORA_DEFAULT_PATH = Path("models/lora/Qwen4-35B-A3B-Cyber-LoRA.gguf")
+CYBER_MERGED_DEFAULT_PATH = Path("models/Qwen4-35B-A3B-Cyber-GGUF/Qwen4-35B-A3B-Cyber-IQ4_XS.gguf")
+
+
+def resolve_cyber_model_and_mode(
+    explicit_model: str,
+    cyber_mode: str,
+    default_model: Path,
+    merged_path: Path = CYBER_MERGED_DEFAULT_PATH,
+) -> Tuple[Path, str, bool]:
+    """
+    Resolve (model_path, effective_lora_mode, using_merged_cyber).
+    Quando --cyber-mode on (sem --model explicito) e o GGUF merged estiver baixado,
+    usa o GGUF merged em velocidade total (sem --lora). Caso contrario, usa o LoRA de 71 MB.
+    """
+    if explicit_model:
+        return Path(explicit_model), cyber_mode, False
+    if cyber_mode == "on" and merged_path.exists():
+        return merged_path, "off", True
+    return default_model, cyber_mode, False
 
 
 METAL_OS_HEADROOM_GB = 1.0  # Margem no working set Metal p/ WindowServer/apps
@@ -671,7 +690,7 @@ def check_guardrails(
 
     # 4. Verifica tamanho do arquivo de modelo vs RAM disponivel (quando arquivo existe)
     if model_path.exists() and gpu.unified_memory:
-        size_gb = model_path.stat().st_size / (1024**3)
+        size_gb = backbone_gb if (qwen4 and "-00001-of-" not in model_path.name) else (model_path.stat().st_size / (1024**3))
         if size_gb > mem.ram_total_gb - 3.0:
             warnings.append(
                 f"O backbone '{model_path.name}' tem {size_gb:.1f} GB, mais que a RAM util do Mac "
@@ -684,7 +703,7 @@ def check_guardrails(
                 "feche apps pesados antes de subir para evitar swap."
             )
     elif model_path.exists():
-        size_gb = model_path.stat().st_size / (1024**3)
+        size_gb = backbone_gb if (qwen4 and "-00001-of-" not in model_path.name) else (model_path.stat().st_size / (1024**3))
         headroom = mem.ram_available_gb + max(0.0, gpu.vram_gb - 1.2)
         if size_gb > headroom:
             warnings.append(
@@ -1048,11 +1067,11 @@ def main() -> int:
     else:
         engine_kind = "llama.cpp" if gpu.backend == "metal" else "ik_llama.cpp"
 
-    if args.model:
-        model_path = Path(args.model)
-    else:
-        q = str(saved_profile.get("recommended_quant", "UD-IQ4_XS") or "UD-IQ4_XS")
-        model_path = Path(f"models/{q}/Qwen4-35B-A3B-{q}-00001-of-00002.gguf")
+    q = str(saved_profile.get("recommended_quant", "UD-IQ4_XS") or "UD-IQ4_XS")
+    default_model_path = Path(f"models/{q}/Qwen4-35B-A3B-{q}-00001-of-00002.gguf")
+    model_path, resolved_cyber_mode, using_merged_cyber = resolve_cyber_model_and_mode(
+        args.model, args.cyber_mode, default_model_path, CYBER_MERGED_DEFAULT_PATH
+    )
     backbone_gb = quant_backbone_gb(model_path)
     qwen4 = is_qwen4_model(model_path)
 
@@ -1101,7 +1120,7 @@ def main() -> int:
             warnings.append(arch_warn)
 
     cyber_lora_path = Path(args.cyber_lora) if args.cyber_lora else CYBER_LORA_DEFAULT_PATH
-    effective_cyber_mode = args.cyber_mode
+    effective_cyber_mode = resolved_cyber_mode
     if effective_cyber_mode != "off" and not qwen4:
         warnings.append("Cybersec LoRA e exclusivo do Qwen4-35B-A3B — ignorado em modelo GGUF generico.")
         effective_cyber_mode = "off"

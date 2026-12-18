@@ -25,7 +25,7 @@ NAME ?=
 YES ?= 0
 PROFILE_FILE := results/.hardware_profile.json
 
-.PHONY: help setup install rebuild install-hooks config download download-cyber-lora doctor doctor-json estimate dry server server-big tray tray-install tray-uninstall cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all quality-cyber roofline compare privacy-check clean list-models clean-models
+.PHONY: help setup install rebuild install-hooks config download download-cyber-lora download-cyber-merged doctor doctor-json estimate dry server server-big tray tray-install tray-uninstall cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all quality-cyber roofline compare privacy-check clean list-models clean-models
 
 help:
 	@echo ""
@@ -54,7 +54,8 @@ help:
 	@echo "  make estimate          Tabela de quantizacoes (VRAM/RAM/NVMe vs qualidade)"
 	@echo "  make dry               Opcional: mostra as flags geradas sem subir nada"
 	@echo "  make download          Baixa o quant configurado (ou QUANT=UD-IQ2_XXS)"
-	@echo "  make download-cyber-lora Baixa o Cybersec LoRA (71 MB) com verificacao SHA256"
+	@echo "  make download-cyber-lora   Baixa o Cybersec LoRA (71 MB, hot-toggle) com verificacao SHA256"
+	@echo "  make download-cyber-merged Baixa o Cybersec IQ4_XS merged (29.7 GiB, velocidade cheia no botao Cybersec) + SHA256"
 	@echo "  make download REPO=<org/repo> FILE=<arquivo.gguf>  Baixa qualquer GGUF do Hugging Face"
 	@echo "                         (depois: make cli MODEL=models/<repo>/<arquivo.gguf>)"
 	@echo "  make bench             Benchmark protegido (cgroup + -dple -dexp + choom)"
@@ -105,6 +106,14 @@ download-cyber-lora:
 	@curl -fL --retry 3 "https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF/resolve/main/Qwen4-35B-A3B-Cyber-LoRA.gguf" -o models/lora/Qwen4-35B-A3B-Cyber-LoRA.gguf
 	@$(PYTHON) -c "import hashlib, pathlib, sys; p = pathlib.Path('models/lora/Qwen4-35B-A3B-Cyber-LoRA.gguf'); sums = pathlib.Path('models/lora/Qwen4-35B-A3B-Cyber.SHA256SUMS').read_text(encoding='utf-8'); expected = next((l.split()[0] for l in sums.splitlines() if 'Qwen4-35B-A3B-Cyber-LoRA.gguf' in l), ''); actual = hashlib.sha256(p.read_bytes()).hexdigest(); ok = bool(expected) and actual == expected; (print(f'[OK] SHA256 verified: {actual}') if ok else (p.unlink(missing_ok=True), print(f'[ERROR] SHA256 mismatch: expected={expected} actual={actual}'), sys.exit(1)))"
 	@echo "[OK] Ready! Toggle Cybersec Mode in Glass Panel / Tray or run: make server CYBER=on"
+
+download-cyber-merged:
+	@test -x .venv/bin/hf || { echo "[ERRO] Rode 'make setup' primeiro para criar .venv com hf CLI."; exit 1; }
+	@mkdir -p models/Qwen4-35B-A3B-Cyber-GGUF
+	@echo "[INFO] Downloading Qwen4-35B-A3B-Cyber-IQ4_XS.gguf (~29.7 GiB) + SHA256SUMS..."
+	@.venv/bin/hf download sergiogmn/Qwen4-35B-A3B-Cyber-GGUF --include "Qwen4-35B-A3B-Cyber-IQ4_XS.gguf" --include "SHA256SUMS" --local-dir models/Qwen4-35B-A3B-Cyber-GGUF
+	@$(PYTHON) -c "import hashlib, pathlib, sys; p = pathlib.Path('models/Qwen4-35B-A3B-Cyber-GGUF/Qwen4-35B-A3B-Cyber-IQ4_XS.gguf'); sums = pathlib.Path('models/Qwen4-35B-A3B-Cyber-GGUF/SHA256SUMS').read_text(encoding='utf-8'); expected = next((l.split()[0] for l in sums.splitlines() if 'Qwen4-35B-A3B-Cyber-IQ4_XS.gguf' in l), ''); h = hashlib.sha256(); f = p.open('rb'); [h.update(c) for c in iter(lambda: f.read(16*1024*1024), b'')]; f.close(); actual = h.hexdigest(); ok = bool(expected) and actual == expected; (print(f'[OK] SHA256 verified: {actual}') if ok else (print(f'[ERROR] SHA256 mismatch: expected={expected} actual={actual}'), sys.exit(1)))"
+	@echo "[OK] Ready! Cybersec Mode in Glass Panel / Tray and 'make server CYBER=on' now run at full ClassLRU speed!"
 
 download:
 	@if [ -n "$(REPO)" ]; then \
