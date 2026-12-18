@@ -6,6 +6,7 @@ FILE ?=
 CTX ?= 0
 KV_PROFILE ?=
 CYBER ?= off
+VISION ?= auto
 ENGINE ?= auto
 PORT ?= 0
 LABEL ?= baseline-ik-llama
@@ -29,7 +30,7 @@ NAME ?=
 YES ?= 0
 PROFILE_FILE := results/.hardware_profile.json
 
-.PHONY: help setup install rebuild install-hooks config download download-cyber-lora download-cyber-merged doctor doctor-json estimate dry server server-big tray tray-install tray-uninstall cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all quality-cyber quality-code context-curve roofline compare privacy-check clean list-models clean-models
+.PHONY: help setup install rebuild install-hooks config download download-mmproj download-cyber-lora download-cyber-merged doctor doctor-json estimate dry server server-big tray tray-install tray-uninstall cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all quality-cyber quality-code context-curve roofline compare privacy-check clean list-models clean-models
 
 help:
 	@echo ""
@@ -57,7 +58,8 @@ help:
 	@echo "  make doctor            Diagnostico nao-interativo da maquina + viabilidade"
 	@echo "  make estimate          Tabela de quantizacoes (VRAM/RAM/NVMe vs qualidade)"
 	@echo "  make dry               Opcional: mostra as flags geradas sem subir nada"
-	@echo "  make download          Baixa o quant configurado (ou QUANT=UD-IQ2_XXS)"
+	@echo "  make download              Baixa o quant configurado (ou QUANT=UD-IQ2_XXS)"
+	@echo "  make download-mmproj       Baixa o projetor de visao Qwen4 mmproj-BF16.gguf (861 MiB) p/ screenshots/imagens"
 	@echo "  make download-cyber-lora   Baixa o Cybersec LoRA (71 MB, hot-toggle) com verificacao SHA256"
 	@echo "  make download-cyber-merged Baixa o Cybersec IQ4_XS merged (29.7 GiB, velocidade cheia no botao Cybersec) + SHA256"
 	@echo "  make download REPO=<org/repo> FILE=<arquivo.gguf>  Baixa qualquer GGUF do Hugging Face"
@@ -103,7 +105,17 @@ estimate:
 	@$(PYTHON) scripts/doctor.py --mode estimate
 
 dry:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --cyber-mode "$(CYBER)" --engine "$(ENGINE)" --dry-run
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --cyber-mode "$(CYBER)" --vision "$(VISION)" --engine "$(ENGINE)" --dry-run
+
+download-mmproj:
+	@mkdir -p models/mmproj
+	@echo "[INFO] Downloading Qwen4 vision projector mmproj-BF16.gguf (~861 MiB) to models/mmproj/..."
+	@if [ -x .venv/bin/hf ]; then \
+		.venv/bin/hf download unsloth/Qwen4-35B-A3B-GGUF --include "mmproj-BF16.gguf" --local-dir models/mmproj; \
+	else \
+		curl -fL --retry 3 "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-BF16.gguf" -o models/mmproj/mmproj-BF16.gguf; \
+	fi
+	@echo "[OK] Ready! Vision is auto-enabled by run_safe.py (GPU on >8.5 GB cards with headroom; CPU 0-VRAM fallback on 6 GB)."
 
 download-cyber-lora:
 	@mkdir -p models/lora
@@ -146,10 +158,10 @@ download:
 	fi
 
 server:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --cyber-mode "$(CYBER)" --engine "$(ENGINE)"
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --cyber-mode "$(CYBER)" --vision "$(VISION)" --engine "$(ENGINE)"
 
 server-big:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx 262144 --kv-profile auto --cyber-mode "$(CYBER)" --engine "$(ENGINE)"
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx 262144 --kv-profile auto --cyber-mode "$(CYBER)" --vision "$(VISION)" --engine "$(ENGINE)"
 
 tray:
 	@setsid -f $(PYTHON) scripts/tray_app.py --show </dev/null >/dev/null 2>&1
@@ -201,7 +213,7 @@ full:
 		--open-browser
 
 web:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --open-browser
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --vision "$(VISION)" --open-browser
 
 bench: bench-baseline
 

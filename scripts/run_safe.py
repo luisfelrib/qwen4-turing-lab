@@ -235,6 +235,94 @@ KV_PROFILE_CHOICES = ("auto", "iq4_nl", "q4_0", "q6_q4", "q8_0", "f16")
 CYBER_MODE_CHOICES = ("off", "standby", "on")
 CYBER_LORA_DEFAULT_PATH = Path("models/lora/Qwen4-35B-A3B-Cyber-LoRA.gguf")
 CYBER_MERGED_DEFAULT_PATH = Path("models/Qwen4-35B-A3B-Cyber-GGUF/Qwen4-35B-A3B-Cyber-IQ4_XS.gguf")
+VISION_MODE_CHOICES = ("auto", "gpu", "cpu", "off")
+MMPROJ_DEFAULT_DIR = Path("models/mmproj")
+MMPROJ_DEFAULT_PATH = MMPROJ_DEFAULT_DIR / "mmproj-BF16.gguf"
+# Medido na RTX 3060 12 GB: mmproj-BF16.gguf (861 MiB) + buffer ViT CUDA (~310 MiB) = ~1.15 GiB (~1.20 GiB seguro)
+MMPROJ_VRAM_GB = 1.20
+
+
+def find_mmproj_path(
+    model_path: Path,
+    qwen4: bool,
+    explicit_mmproj: str = "",
+    default_dir: Path = MMPROJ_DEFAULT_DIR,
+) -> Optional[Path]:
+    """Localiza mmproj GGUF para visao multimodal (pasta do modelo ou models/mmproj/ para Qwen4)."""
+    if explicit_mmproj.strip():
+        return Path(explicit_mmproj.strip())
+
+    def _pick_from_dir(directory: Path) -> Optional[Path]:
+        if not directory.is_dir():
+            return None
+        matches = sorted(
+            p for p in directory.iterdir()
+            if p.is_file() and p.suffix.lower() == ".gguf" and "mmproj" in p.name.lower()
+        )
+        if not matches:
+            return None
+        for pref in ("bf16", "f16"):
+            for p in matches:
+                if pref in p.name.lower():
+                    return p
+        return matches[0]
+
+    local_hit = _pick_from_dir(model_path.parent)
+    if local_hit is not None:
+        return local_hit
+    if qwen4:
+        return _pick_from_dir(default_dir)
+    return None
+
+
+def resolve_vision_config(
+    gpu: GPUInfo,
+    ctx_size: int,
+    kv_profile: str,
+    n_cpu_moe: int,
+    backbone_gb: float,
+    engine_kind: str,
+    ubatch_size: int,
+    mmproj_path: Optional[Path],
+    vision_mode: str = "auto",
+    qwen4: bool = True,
+    base_extra_core_gb: float = 0.0,
+) -> Tuple[Optional[Path], bool, float, str]:
+    """
+    Resolve (effective_mmproj_path, offload_to_gpu, mmproj_vram_gb, effective_mode).
+    - 'auto': GPU em placas > 8.5 GB quando sobrar folga confortavel (>= DISPLAY_HEADROOM + 0.35 GB),
+      senao CPU (--no-mmproj-offload, 0 MiB de VRAM, seguro em 6 GB / VRAM apertada).
+    - 'gpu' : forca ViT na GPU (~1.20 GiB VRAM em CUDA; 5x mais rapido em screenshots HD).
+    - 'cpu' : forca ViT na CPU (--no-mmproj-offload, 0 MiB de VRAM).
+    - 'off' : desativa visao mesmo com mmproj baixado.
+    """
+    mode = (vision_mode or "auto").strip().lower()
+    if mode == "off" or mmproj_path is None:
+        return None, False, 0.0, "off"
+    if mode == "cpu" or not gpu.detected:
+        return mmproj_path, False, 0.0, "cpu"
+    if mode == "gpu":
+        vram_cost = MMPROJ_VRAM_GB if gpu.backend == "cuda" else 0.0
+        return mmproj_path, True, vram_cost, "gpu"
+
+    # Modo 'auto'
+    if gpu.backend == "metal":
+        return mmproj_path, True, 0.0, "gpu"
+    if gpu.backend == "cuda" and gpu.vram_gb > 8.5:
+        has_ictk = engine_kind == "ik_llama.cpp"
+        ubatch_extra_gb = 0.65 if (engine_kind == "llama.cpp" and ubatch_size >= 2048) else 0.0
+        if qwen4:
+            base_gb = (2.70 if ctx_size >= 131072 else 2.60) + ubatch_extra_gb + max(0.0, base_extra_core_gb)
+            est_kv = estimate_kv_cache_gb(
+                ctx_size, gpu.vram_gb, kv_profile=kv_profile, backend=gpu.backend, has_ictk=has_ictk
+            )
+            static_moe_gb = estimate_static_moe_gb(n_cpu_moe, backbone_gb)
+            spare_after_mmproj = gpu.vram_free_gb - (base_gb + static_moe_gb + est_kv + MMPROJ_VRAM_GB)
+        else:
+            spare_after_mmproj = gpu.vram_free_gb - (backbone_gb + 1.0 + MMPROJ_VRAM_GB)
+        if spare_after_mmproj >= DISPLAY_HEADROOM_GB + 0.35:
+            return mmproj_path, True, MMPROJ_VRAM_GB, "gpu"
+    return mmproj_path, False, 0.0, "cpu"
 
 
 def resolve_cyber_model_and_mode(
@@ -631,6 +719,7 @@ def check_vram_fit(
     qwen4: bool = True,
     has_ictk: bool = True,
     ubatch_size: int = 0,
+    extra_core_gb: float = 0.0,
 ) -> Tuple[str, float, float, str]:
     """
     Verifica se o contexto + KV + camadas estaticas cabem na VRAM livre atual (com apps paralelos).
@@ -642,7 +731,7 @@ def check_vram_fit(
     if (not qwen4) or (not gpu.detected) or gpu.backend != "cuda":
         return "ok", 0.0, gpu.vram_free_gb, ""
     ubatch_extra_gb = 0.65 if ((not has_ictk) and ubatch_size >= 2048) else 0.0
-    base_model_gb = (2.70 if ctx_size >= 131072 else 2.60) + ubatch_extra_gb
+    base_model_gb = (2.70 if ctx_size >= 131072 else 2.60) + ubatch_extra_gb + max(0.0, extra_core_gb)
     est_kv = estimate_kv_cache_gb(
         ctx_size, gpu.vram_gb, kv_profile=kv_profile, backend=gpu.backend, has_ictk=has_ictk
     )
@@ -687,6 +776,7 @@ def check_guardrails(
     backbone_gb: float = 21.5,
     engine_kind: str = "ik_llama.cpp",
     ubatch_size: int = 0,
+    extra_core_gb: float = 0.0,
 ) -> Tuple[List[str], List[str]]:
     """Retorna (warnings, blocking_errors)."""
     warnings: List[str] = []
@@ -736,6 +826,7 @@ def check_guardrails(
             qwen4=qwen4,
             has_ictk=(engine_kind == "ik_llama.cpp"),
             ubatch_size=ubatch_size,
+            extra_core_gb=extra_core_gb,
         )
         if fit_status == "block":
             if allow_unsafe:
@@ -794,6 +885,8 @@ def build_command(
     cyber_lora_path: Optional[Path] = None,
     moe_cache_cpu_share: str = "auto",
     ubatch_size: int = 0,
+    mmproj_path: Optional[Path] = None,
+    mmproj_offload: bool = True,
 ) -> Tuple[List[str], List[Tuple[str, str]]]:
     """Monta comando seguro + lista explicativa (flag, motivo)."""
     # Quando o binario ainda nao existe (dry-run), usa conjunto padrao do engine alvo
@@ -824,6 +917,8 @@ def build_command(
                 "--lora",
                 "--lora-scaled",
                 "--lora-init-without-apply",
+                "--mmproj",
+                "--no-mmproj-offload",
                 "--jinja",
                 "--alias",
                 "--reasoning",
@@ -852,6 +947,8 @@ def build_command(
             "--lora",
             "--lora-scaled",
             "--lora-init-without-apply",
+            "--mmproj",
+            "--no-mmproj-offload",
             "--jinja",
             "--alias",
             "--reasoning",
@@ -1060,6 +1157,26 @@ def build_command(
                     )
                 )
 
+    # Visao multimodal (--mmproj): habilita leitura nativa de imagens/screenshots (GPU ou CPU --no-mmproj-offload)
+    already_mmproj = any(f in extra_args for f in ("-mm", "--mmproj", "--no-mmproj"))
+    if (not already_mmproj) and mmproj_path is not None and has_flag("--mmproj"):
+        cmd.extend(["--mmproj", str(mmproj_path)])
+        if (not mmproj_offload) and has_flag("--no-mmproj-offload"):
+            cmd.append("--no-mmproj-offload")
+            explanations.append(
+                (
+                    f"--mmproj {mmproj_path.name} --no-mmproj-offload",
+                    "Visao multimodal na CPU (0 MiB VRAM extra; mantem ClassLRU intacto; ~3.7s em 640x360 / ~13s em 1280x720).",
+                )
+            )
+        else:
+            explanations.append(
+                (
+                    f"--mmproj {mmproj_path.name}",
+                    "Visao multimodal nativa na GPU (~1.15 GiB VRAM; ~1.9-2.7s por screenshot HD, 5x mais rapido que CPU).",
+                )
+            )
+
     if extra_args:
         cmd.extend(extra_args)
         explanations.append((" ".join(extra_args), "Flags extras informadas manualmente pelo usuario."))
@@ -1104,6 +1221,19 @@ def main() -> int:
         "--cyber-lora",
         default=str(CYBER_LORA_DEFAULT_PATH),
         help="Caminho do arquivo GGUF do Cybersec LoRA",
+    )
+    parser.add_argument(
+        "--vision",
+        "--mmproj-mode",
+        dest="vision_mode",
+        choices=list(VISION_MODE_CHOICES),
+        default="auto",
+        help="Visao multimodal (mmproj): auto (GPU se >8.5GB c/ folga, senao CPU 0 VRAM), gpu, cpu ou off",
+    )
+    parser.add_argument(
+        "--mmproj",
+        default="",
+        help="Caminho explicito para o arquivo mmproj GGUF (vazio = auto-detecta pasta do modelo ou models/mmproj/)",
     )
     parser.add_argument("--extra-args", default="", help="Flags extras opcionais")
     parser.add_argument("--allow-unsafe", action="store_true", help="Permite continuar mesmo com combinacoes bloqueadas")
@@ -1203,6 +1333,33 @@ def main() -> int:
     saved_kv_profile = str(saved_profile.get("kv_profile", "auto") or "auto")
     kv_profile = args.kv_profile if args.kv_profile else saved_kv_profile
 
+    # GGUF Cybersec merged (arquivo unico) ocupa ~0.55 GiB a mais nos tensores core na GPU que o UD-IQ4_XS
+    base_extra_core_gb = 0.55 if (using_merged_cyber or ("cyber" in model_path.name.lower() and qwen4)) else 0.0
+
+    # Visao multimodal (--mmproj): detecta arquivo e escolhe GPU vs CPU (--no-mmproj-offload) com seguranca de VRAM
+    detected_mmproj = find_mmproj_path(model_path, qwen4=qwen4, explicit_mmproj=args.mmproj)
+    mmproj_missing_err: Optional[str] = None
+    if args.mmproj.strip() and detected_mmproj is not None and not detected_mmproj.exists():
+        mmproj_missing_err = (
+            f"Arquivo --mmproj nao encontrado em '{detected_mmproj}'. "
+            "Baixe o projetor oficial do Qwen4 (861 MiB) com: make download-mmproj"
+        )
+        detected_mmproj = None
+    eff_mmproj_path, mmproj_offload, mmproj_vram_gb, _eff_vision_mode = resolve_vision_config(
+        gpu=gpu,
+        ctx_size=ctx_size,
+        kv_profile=kv_profile,
+        n_cpu_moe=n_cpu_moe,
+        backbone_gb=backbone_gb,
+        engine_kind=engine_kind,
+        ubatch_size=ubatch_size,
+        mmproj_path=detected_mmproj,
+        vision_mode=args.vision_mode,
+        qwen4=qwen4,
+        base_extra_core_gb=base_extra_core_gb,
+    )
+    total_extra_core_gb = round(base_extra_core_gb + mmproj_vram_gb, 2)
+
     warnings, errors = check_guardrails(
         gpu,
         mem,
@@ -1217,7 +1374,13 @@ def main() -> int:
         backbone_gb=backbone_gb,
         engine_kind=engine_kind,
         ubatch_size=ubatch_size,
+        extra_core_gb=total_extra_core_gb,
     )
+    if mmproj_missing_err:
+        if args.dry_run:
+            warnings.append(mmproj_missing_err)
+        else:
+            errors.append(mmproj_missing_err)
     if engine_kind in ("ik_llama.cpp", "llama.cpp") and gpu.backend == "cuda":
         arch_warn = check_cuda_arch_mismatch(gpu, Path(f"third_party/{engine_kind}"))
         if arch_warn:
@@ -1267,8 +1430,6 @@ def main() -> int:
     elif saved_cache_mode == "off":
         moe_cache_mib = 0
     else:
-        # GGUF Cybersec merged (arquivo unico) ocupa ~0.55 GiB a mais nos tensores core na GPU que o UD-IQ4_XS
-        extra_core_gb = 0.55 if (using_merged_cyber or ("cyber" in model_path.name.lower() and qwen4)) else 0.0
         moe_cache_mib = compute_auto_moe_cache_mib(
             gpu,
             ctx_size,
@@ -1278,7 +1439,7 @@ def main() -> int:
             backbone_gb=backbone_gb,
             engine_kind=engine_kind,
             ubatch_size=ubatch_size,
-            extra_core_gb=extra_core_gb,
+            extra_core_gb=total_extra_core_gb,
         )
 
     binary_display = binary or (
@@ -1306,6 +1467,8 @@ def main() -> int:
         cyber_lora_path=cyber_lora_path if effective_cyber_mode != "off" else None,
         moe_cache_cpu_share=args.moe_cache_cpu_share,
         ubatch_size=ubatch_size,
+        mmproj_path=eff_mmproj_path,
+        mmproj_offload=mmproj_offload,
     )
 
     print("=" * 76)

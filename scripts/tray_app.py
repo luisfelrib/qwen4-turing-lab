@@ -537,31 +537,33 @@ def save_profile_fields(updates: Dict[str, Any]) -> Dict[str, Any]:
     return prof
 
 
-def sync_opencode_context(ctx_size: int, port: int) -> None:
-    """Se ~/.config/opencode/opencode.json apontar para nossa porta local, mantem limit.context sincronizado."""
-    if not OPENCODE_CONFIG.exists():
+def sync_opencode_context(ctx_size: int, port: int, config_path: Path = OPENCODE_CONFIG) -> None:
+    """Se ~/.config/opencode/opencode.json apontar para nossa porta local, mantem limit.context sincronizado (v2 providers e v1 provider)."""
+    if not config_path.exists():
         return
     try:
-        data = json.loads(OPENCODE_CONFIG.read_text(encoding="utf-8"))
-        providers = data.get("provider")
-        if not isinstance(providers, dict):
-            return
+        data = json.loads(config_path.read_text(encoding="utf-8"))
         changed = False
         target_url = f"http://127.0.0.1:{port}/v1"
-        for prov in providers.values():
-            if not isinstance(prov, dict):
+        for root_key, cfg_key in (("providers", "settings"), ("provider", "options")):
+            providers = data.get(root_key)
+            if not isinstance(providers, dict):
                 continue
-            opts = prov.get("options") or {}
-            if opts.get("baseURL") == target_url:
-                models = prov.get("models") or {}
-                for m in models.values():
-                    if isinstance(m, dict):
-                        lim = m.setdefault("limit", {})
-                        if isinstance(lim, dict) and lim.get("context") != ctx_size:
-                            lim["context"] = ctx_size
-                            changed = True
+            for prov in providers.values():
+                if not isinstance(prov, dict):
+                    continue
+                opts = prov.get(cfg_key) or prov.get("settings") or prov.get("options") or {}
+                if isinstance(opts, dict) and opts.get("baseURL") == target_url:
+                    models = prov.get("models") or {}
+                    if isinstance(models, dict):
+                        for m in models.values():
+                            if isinstance(m, dict):
+                                lim = m.setdefault("limit", {})
+                                if isinstance(lim, dict) and lim.get("context") != ctx_size:
+                                    lim["context"] = ctx_size
+                                    changed = True
         if changed:
-            OPENCODE_CONFIG.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            config_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     except Exception:
         pass
 

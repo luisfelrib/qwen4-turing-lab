@@ -612,6 +612,162 @@ class TestSlice2ArchAndUi(unittest.TestCase):
         ml_out = "Some generated answer...\n[ Prompt: 422.3 t/s | Generation: 58.7 t/s ]\n"
         self.assertEqual(bench_baseline.parse_timings("", ml_out), (422.3, 58.7, None, None))
 
+    def test_vision_mmproj_auto_gpu_vs_cpu_and_generic_isolation(self) -> None:
+        gpu_12gb = _make_gpu(name="NVIDIA GeForce RTX 3060", vram_gb=12.0, vram_free_gb=11.4, compute_cap="8.6", pcie_gen=4)
+        gpu_6gb = _make_gpu(
+            name="NVIDIA GeForce GTX 1660 SUPER",
+            vram_gb=6.0,
+            vram_free_gb=5.4,
+            compute_cap="7.5",
+            has_tensor_cores=False,
+            est_bandwidth_gbs=336.0,
+            pcie_gen=3,
+        )
+        gpu_busy = _make_gpu(name="NVIDIA GeForce RTX 3060", vram_gb=12.0, vram_free_gb=6.8, compute_cap="8.6", pcie_gen=4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            qwen_dir = root / "UD-IQ4_XS"
+            qwen_dir.mkdir()
+            qwen_model = qwen_dir / "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+            qwen_model.write_bytes(b"GGUF")
+            mm_dir = root / "mmproj"
+            mm_dir.mkdir()
+            mm_file = mm_dir / "mmproj-BF16.gguf"
+            mm_file.write_bytes(b"GGUF")
+            gen_dir = root / "Qwen3.5-9B-GGUF"
+            gen_dir.mkdir()
+            gen_model = gen_dir / "Qwen3.5-9B-Q4_K_M.gguf"
+            gen_model.write_bytes(b"GGUF")
+
+            # Qwen4 auto-detects shared models/mmproj/mmproj-BF16.gguf; generic GGUF does NOT
+            self.assertEqual(run_safe.find_mmproj_path(qwen_model, qwen4=True, default_dir=mm_dir), mm_file)
+            self.assertIsNone(run_safe.find_mmproj_path(gen_model, qwen4=False, default_dir=mm_dir))
+
+            # 12 GB with headroom -> auto chooses GPU offload (deducts 1.20 GiB)
+            p1, off1, vram1, mode1 = run_safe.resolve_vision_config(
+                gpu_12gb, 262144, "auto", 40, 21.5, "llama.cpp", 2048, mm_file, vision_mode="auto", qwen4=True
+            )
+            self.assertEqual((p1, off1, vram1, mode1), (mm_file, True, run_safe.MMPROJ_VRAM_GB, "gpu"))
+            lru_with_gpu_mmproj = run_safe.compute_auto_moe_cache_mib(
+                gpu_12gb, 262144, 40, False, kv_profile="auto", engine_kind="llama.cpp", ubatch_size=2048, extra_core_gb=vram1
+            )
+            lru_without = run_safe.compute_auto_moe_cache_mib(
+                gpu_12gb, 262144, 40, False, kv_profile="auto", engine_kind="llama.cpp", ubatch_size=2048, extra_core_gb=0.0
+            )
+            self.assertLess(lru_with_gpu_mmproj, lru_without)
+            self.assertGreater(lru_with_gpu_mmproj, 2000)
+
+            # 6 GB Turing -> auto chooses CPU (--no-mmproj-offload, 0 VRAM cost)
+            p2, off2, vram2, mode2 = run_safe.resolve_vision_config(
+                gpu_6gb, 131072, "auto", 40, 21.5, "ik_llama.cpp", 0, mm_file, vision_mode="auto", qwen4=True
+            )
+            self.assertEqual((p2, off2, vram2, mode2), (mm_file, False, 0.0, "cpu"))
+
+            # 12 GB with another app using VRAM -> auto falls back cleanly to CPU (0 VRAM cost)
+            p3, off3, vram3, mode3 = run_safe.resolve_vision_config(
+                gpu_busy, 262144, "auto", 40, 21.5, "llama.cpp", 0, mm_file, vision_mode="auto", qwen4=True
+            )
+            self.assertEqual((p3, off3, vram3, mode3), (mm_file, False, 0.0, "cpu"))
+
+            # Explicit off disables mmproj even when file exists
+            p4, off4, vram4, mode4 = run_safe.resolve_vision_config(
+                gpu_12gb, 262144, "auto", 40, 21.5, "llama.cpp", 2048, mm_file, vision_mode="off", qwen4=True
+            )
+            self.assertEqual((p4, off4, vram4, mode4), (None, False, 0.0, "off"))
+
+            # build_command emits --mmproj (GPU) vs --mmproj + --no-mmproj-offload (CPU)
+            cmd_gpu, _ = run_safe.build_command(
+                binary_display="third_party/llama.cpp/build/bin/llama-server",
+                supported_flags=set(),
+                engine_kind="llama.cpp",
+                model_path=qwen_model,
+                mode="server",
+                host="127.0.0.1",
+                port=8080,
+                gpu=gpu_12gb,
+                cpu=_make_cpu(),
+                ngl=99,
+                n_cpu_moe=40,
+                ctx_size=262144,
+                threads=6,
+                moe_cache_mib=lru_with_gpu_mmproj,
+                kv_profile="auto",
+                extra_args=[],
+                qwen4=True,
+                ubatch_size=2048,
+                mmproj_path=mm_file,
+                mmproj_offload=True,
+            )
+            self.assertIn("--mmproj", cmd_gpu)
+            self.assertIn(str(mm_file), cmd_gpu)
+            self.assertNotIn("--no-mmproj-offload", cmd_gpu)
+
+            cmd_cpu, _ = run_safe.build_command(
+                binary_display="third_party/llama.cpp/build/bin/llama-server",
+                supported_flags=set(),
+                engine_kind="llama.cpp",
+                model_path=qwen_model,
+                mode="server",
+                host="127.0.0.1",
+                port=8080,
+                gpu=gpu_6gb,
+                cpu=_make_cpu(),
+                ngl=99,
+                n_cpu_moe=40,
+                ctx_size=131072,
+                threads=6,
+                moe_cache_mib=640,
+                kv_profile="auto",
+                extra_args=[],
+                qwen4=True,
+                mmproj_path=mm_file,
+                mmproj_offload=False,
+            )
+            self.assertIn("--mmproj", cmd_cpu)
+            self.assertIn("--no-mmproj-offload", cmd_cpu)
+
+    def test_sync_opencode_context_v2_and_v1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # OpenCode v2 schema ("providers" + "settings")
+            cfg_v2 = Path(tmp) / "opencode_v2.json"
+            cfg_v2.write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "qwen4-local": {
+                                "settings": {"baseURL": "http://127.0.0.1:1708/v1"},
+                                "models": {"qwen4-35b-a3b": {"limit": {"context": 131072, "output": 32768}}},
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tray_app.sync_opencode_context(262144, 1708, config_path=cfg_v2)
+            out_v2 = json.loads(cfg_v2.read_text(encoding="utf-8"))
+            self.assertEqual(out_v2["providers"]["qwen4-local"]["models"]["qwen4-35b-a3b"]["limit"]["context"], 262144)
+            self.assertEqual(out_v2["providers"]["qwen4-local"]["models"]["qwen4-35b-a3b"]["limit"]["output"], 32768)
+
+            # OpenCode v1 legacy schema ("provider" + "options")
+            cfg_v1 = Path(tmp) / "opencode_v1.json"
+            cfg_v1.write_text(
+                json.dumps(
+                    {
+                        "provider": {
+                            "qwen4-local": {
+                                "options": {"baseURL": "http://127.0.0.1:8080/v1"},
+                                "models": {"qwen4-35b-a3b": {"limit": {"context": 65536, "output": 8192}}},
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tray_app.sync_opencode_context(131072, 8080, config_path=cfg_v1)
+            out_v1 = json.loads(cfg_v1.read_text(encoding="utf-8"))
+            self.assertEqual(out_v1["provider"]["qwen4-local"]["models"]["qwen4-35b-a3b"]["limit"]["context"], 131072)
+
 
 if __name__ == "__main__":
     unittest.main()

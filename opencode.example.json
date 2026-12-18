@@ -21,21 +21,67 @@
     }
   ],
   "model": "qwen4-local/qwen4-35b-a3b",
-  "provider": {
+  "providers": {
     "qwen4-local": {
-      "npm": "@ai-sdk/openai-compatible",
+      "package": "aisdk:@ai-sdk/openai-compatible",
       "name": "Qwen4 Local (turing-lab)",
-      "options": {
+      "settings": {
         "baseURL": "http://127.0.0.1:8080/v1",
-        "apiKey": "local"
+        "apiKey": "local",
+        "timeout": false,
+        "headerTimeout": 600000,
+        "chunkTimeout": 600000
       },
       "models": {
         "qwen4-35b-a3b": {
           "name": "Qwen4-35B-A3B (UD-IQ4_XS)",
           "limit": {
             "context": 131072,
-            "output": 8192
-          }
+            "output": 32768
+          },
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image"],
+            "output": ["text"],
+            "temperature": true,
+            "reasoning": {
+              "supported": true,
+              "toggle": true,
+              "effort": ["low", "high", "xhigh"]
+            }
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "streamUsage": true
+          },
+          "variants": [
+            {
+              "id": "high",
+              "body": {
+                "reasoning_effort": "high"
+              }
+            },
+            {
+              "id": "low",
+              "body": {
+                "reasoning_effort": "low"
+              }
+            },
+            {
+              "id": "xhigh",
+              "body": {
+                "reasoning_effort": "xhigh"
+              }
+            },
+            {
+              "id": "off",
+              "body": {
+                "chat_template_kwargs": {
+                  "enable_thinking": false
+                }
+              }
+            }
+          ]
         }
       }
     }
