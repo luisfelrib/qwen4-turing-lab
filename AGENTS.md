@@ -15,12 +15,20 @@
 - **Language:** Keep `README.md`, `AGENTS.md`, commit messages, and new UI defaults in **English** (auto-detecting `pt_*` locale in GUI/tray components when appropriate).
 
 ## Key Files
-- `scripts/run_safe.py` — VRAM/RAM guardrails, KV/indexer presets (`resolve_kv_types`), ClassLRU-first + static-layer deduction (`compute_auto_moe_cache_mib`, `estimate_static_moe_gb`, `resolve_moe_cache_cpu_share`), Adaptive MTP (`detect_gguf_mtp_head`, `estimate_mtp_vram_gb`, `resolve_mtp_config`), `.built_cuda_arch` mismatch warnings (`detect_built_cuda_arch`), `--alias`, cgroup v2 (`MemorySwapMax=0`), port fallback.
-- `tests/test_vram_budget.py` — Pure-stdlib `unittest` suite validating multi-GPU VRAM budgets (6 GB, 12 GB, 24 GB, Metal, generic GGUF), profile merge, CUDA arch detection, and GPU-aware UI presets.
+- `scripts/run_safe.py` — VRAM/RAM guardrails, KV/indexer presets (`resolve_kv_types`), ClassLRU-first + static-layer deduction (`compute_auto_moe_cache_mib`, `estimate_static_moe_gb`, `resolve_moe_cache_cpu_share`), Adaptive MTP (`detect_gguf_mtp_head`, `estimate_mtp_vram_gb`, `resolve_mtp_config`), Vision (`find_mmproj_path`, `resolve_vision_config`), `.built_cuda_arch` mismatch warnings (`detect_built_cuda_arch`), `--alias`, cgroup v2 (`MemorySwapMax=0`), port fallback.
+- `tests/test_vram_budget.py` — Pure-stdlib `unittest` suite validating multi-GPU VRAM budgets (6 GB, 12 GB, 24 GB, Metal, generic GGUF), Adaptive MTP, Vision, OpenCode v2/v1 sync, profile merge, CUDA arch detection, and GPU-aware UI presets.
 - `scripts/platform_utils.py` — OS/hardware helpers (`nvidia-smi`, `/proc`, `sysctl`, `vm_stat`, Metal working set, browser opener).
-- `scripts/tray_app.py` — Ubuntu/GNOME top-bar AppIndicator + GTK3 CSS Glass Control Center (EN/PT auto-locale, OpenCode context sync).
+- `scripts/tray_app.py` — Ubuntu/GNOME top-bar AppIndicator + GTK3 CSS Glass Control Center (EN/PT auto-locale, Cybersec & Vision toggles, OpenCode context/input sync, `--screenshot PATH` self-capture).
 - `scripts/quality_eval.py`, `scripts/coding_eval.py` & `scripts/long_context_suite.py` — Deterministic short (8), execution-verified coding (8 isolated Python unit-test tasks + 4K–192K filled-context curve), and long-context degradation (6 probes, `16K–64K+`) suites.
 - `scripts/git_guard.py` & `.githooks/` — Deterministic privacy/hygiene guard (`pre-commit`, `commit-msg`, `pre-push`) blocking personal paths, secrets, weights, oversized files, and local/global `.private-denylist` terms.
+- `docs/RTX_AMPERE_MAINLINE.md` & `docs/GTX_TURING_IK_LLAMA.md` — Dedicated GPU/engine guides holding full benchmark tables, diagrams, and tuning recipes so `README.md` stays concise and hardware-balanced.
+
+## Glass Panel, Media & Documentation Sync Rules (Mandatory)
+Whenever you change **runtime defaults/performance** (`scripts/run_safe.py` — e.g., MTP, ClassLRU, KV, Vision, Cybersec) **or Glass Panel UI/controls** (`scripts/tray_app.py`):
+1. **Update Glass Panel numbers & labels in `scripts/tray_app.py`:** keep `BENCHMARKED_GPU_SPEEDS`, `BENCHMARKED_CYBER_SPEEDS`, `build_tray_ctx_presets()`, `build_tray_cyber_strings()`, and `build_tray_vision_strings()` aligned with **empirically measured** numbers (never fabricate `tok/s`), and update matching assertions in `tests/test_vram_budget.py`.
+2. **Refresh the Glass Panel screenshot:** whenever cards, toggles, pills, badges, or telemetry layout change, regenerate `docs/assets/tray-glass-panel.png` in English via `python3 scripts/tray_app.py --lang en --screenshot docs/assets/tray-glass-panel.png` and inspect it visually before committing.
+3. **Keep `README.md` concise & balanced across GPUs:** `README.md` holds only Quick Start, **at most top 3** items in **Latest Updates**, common architecture/guardrails, a compact Hardware Tracks table, the current Glass Panel preview, and links to deep guides. Put GPU/engine-specific tables, diagrams, and media in `docs/RTX_AMPERE_MAINLINE.md` (Ampere+ / mainline `llama.cpp`) and `docs/GTX_TURING_IK_LLAMA.md` (Turing / 6 GB / `ik_llama.cpp`).
+4. **Reload live Tray when editing `scripts/tray_app.py` locally** (if already running on desktop) so the user sees UI changes immediately.
 
 ## Privacy & Hygiene Rules (Non-Negotiable)
 - **Public repository:** Never commit personal paths, secrets, personal/work project names, or local artifacts (`models/`, `results/`, `.specs/`, `.env`, `.private-denylist`).
@@ -33,3 +41,4 @@
 4. `make privacy-check` — runs `scripts/git_guard.py --head` (zero personal paths, API keys, blocked artifacts, or `.private-denylist` hits)
 5. Keep executable permissions (`chmod +x`) on scripts in `scripts/` and `.githooks/`.
 6. Any change to KV/indexer quantization, cache policy, or engine flags must be validated with **both** throughput (`make bench`) and long-context quality (`make quality-long LONG_TOKENS=16384` or `65536`).
+7. Any change to `scripts/tray_app.py` UI or default GPU presets/speeds must update Glass Panel badges/strings, regenerate `docs/assets/tray-glass-panel.png` (`--lang en --screenshot`), and keep GPU-specific benchmark tables in `docs/RTX_AMPERE_MAINLINE.md` / `docs/GTX_TURING_IK_LLAMA.md` (with `README.md` concise).

@@ -1187,7 +1187,12 @@ def uninstall_autostart() -> int:
     return 0
 
 
-def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
+def run_tray(
+    show_on_start: bool = False,
+    lang_override: str = "",
+    screenshot_path: str = "",
+    screenshot_ctx: int = 131072,
+) -> int:
     active_lang = detect_lang(lang_override)
     try:
         if str(SCRIPT_DIR) not in sys.path:
@@ -1202,22 +1207,24 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
         **STRINGS[active_lang],
         **build_tray_cyber_strings(detected_gpu_info, active_lang, merged_available=has_cyber_merged),
     }
-    # Instancia unica: se ja estiver rodando e passou --show, sinaliza SIGUSR1 para abrir/alternar o painel!
-    lock_file = open(LOCK_PATH, "w", encoding="utf-8")
-    try:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        if show_on_start and PID_PATH.exists():
-            try:
-                old_pid = int(PID_PATH.read_text(encoding="utf-8").strip())
-                os.kill(old_pid, signal.SIGUSR1)
-                return 0
-            except Exception:
-                pass
-        print("[INFO] O Qwen4 Tray ja esta rodando na barra superior.")
-        return 0
+    lock_file = None
+    if not screenshot_path:
+        # Instancia unica: se ja estiver rodando e passou --show, sinaliza SIGUSR1 para abrir/alternar o painel!
+        lock_file = open(LOCK_PATH, "w", encoding="utf-8")
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if show_on_start and PID_PATH.exists():
+                try:
+                    old_pid = int(PID_PATH.read_text(encoding="utf-8").strip())
+                    os.kill(old_pid, signal.SIGUSR1)
+                    return 0
+                except Exception:
+                    pass
+            print("[INFO] O Qwen4 Tray ja esta rodando na barra superior.")
+            return 0
 
-    PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
+        PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
 
     try:
         import gi
@@ -1253,6 +1260,9 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
     base_css = b"""
     window.glass-window {
         background-color: transparent;
+    }
+    window.glass-window.shot-backdrop {
+        background-color: #060913;
     }
     .glass-shell {
         background-color: rgba(10, 14, 26, 0.90);
@@ -2918,6 +2928,84 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 pass
             Gtk.main_quit()
 
+    if screenshot_path:
+        class _ShotCtrl:
+            def __init__(self) -> None:
+                self.port = 8080
+                self.ctx = screenshot_ctx
+                self.state = "on"
+                self.vision_available = True
+                self.cyber_available = True
+
+            def start_async(self) -> None:
+                pass
+
+            def stop_async(self) -> None:
+                pass
+
+            def select_mode(self, _c: int) -> None:
+                pass
+
+            def set_cyber_mode_async(self, _d: bool) -> None:
+                pass
+
+            def set_vision_mode_async(self, _d: bool) -> None:
+                pass
+
+            def open_web(self) -> None:
+                pass
+
+            def copy_api(self) -> None:
+                pass
+
+            def open_log(self) -> None:
+                pass
+
+        shot_ctrl = _ShotCtrl()
+        panel = GlassControlPanel(shot_ctrl)
+        panel.get_style_context().add_class("shot-backdrop")
+        vram_t = round(float(getattr(detected_gpu_info, "vram_gb", 12.0) or 12.0), 1)
+        vram_u = round(min(vram_t - 1.15, 10.50 if vram_t >= 10.0 else 4.75), 2)
+        panel.update_view(
+            "on",
+            screenshot_ctx,
+            8080,
+            vram_u,
+            vram_t,
+            6.2,
+            25.0,
+            31.2,
+            gpu_temp_c=54,
+            cyber_on=False,
+            cyber_available=True,
+            vision_on=False,
+            vision_available=True,
+        )
+        panel.show_all()
+        panel.position_top_right()
+        shot_rc = [1]
+
+        def _capture_and_quit() -> bool:
+            try:
+                gdk_win = panel.get_window()
+                alloc = panel.get_allocation()
+                if gdk_win is not None and alloc.width > 0 and alloc.height > 0:
+                    pb = Gdk.pixbuf_get_from_window(gdk_win, 0, 0, alloc.width, alloc.height)
+                    if pb is not None:
+                        out_p = Path(screenshot_path)
+                        out_p.parent.mkdir(parents=True, exist_ok=True)
+                        pb.savev(str(out_p), "png", [], [])
+                        print(f"[OK] Saved Glass Panel screenshot: {out_p} ({alloc.width}x{alloc.height})")
+                        shot_rc[0] = 0
+            except Exception as exc:
+                print(f"[ERROR] Screenshot capture failed: {exc}", file=sys.stderr)
+            Gtk.main_quit()
+            return False
+
+        GLib.timeout_add(350, _capture_and_quit)
+        Gtk.main()
+        return shot_rc[0]
+
     app = QwenTrayApp()
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, lambda: (app.panel.toggle_visibility(), True)[1])
     signal.signal(signal.SIGINT, lambda *_: app.on_quit(None))
@@ -2930,6 +3018,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Glass Control Center & System Tray for Qwen4 Local AI")
     parser.add_argument("--show", action="store_true", help="Open the floating Glass panel immediately")
     parser.add_argument("--lang", choices=["", "en", "pt"], default="", help="UI language override (default: system locale)")
+    parser.add_argument("--screenshot", default="", help="Render the Glass Panel and save a PNG screenshot to PATH, then exit")
+    parser.add_argument("--screenshot-ctx", type=int, default=131072, help="Context preset highlighted in --screenshot mode (default: 131072)")
     parser.add_argument("--install-autostart", action="store_true", help="Install login autostart and app launcher")
     parser.add_argument("--uninstall-autostart", action="store_true", help="Remove login autostart and app launcher")
     args = parser.parse_args()
@@ -2938,7 +3028,12 @@ def main() -> int:
         return install_autostart(lang=args.lang)
     if args.uninstall_autostart:
         return uninstall_autostart()
-    return run_tray(show_on_start=args.show, lang_override=args.lang)
+    return run_tray(
+        show_on_start=args.show,
+        lang_override=args.lang,
+        screenshot_path=args.screenshot,
+        screenshot_ctx=args.screenshot_ctx,
+    )
 
 
 if __name__ == "__main__":
