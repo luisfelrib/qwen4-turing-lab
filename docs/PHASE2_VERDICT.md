@@ -195,11 +195,22 @@ In Section 5.D, we rejected MTP on **`ik_llama.cpp`** at `256K` (`p_min=0.0`) be
 | `mtp_n2_p050` (`4096 MiB`) | `8/8` (`65.0`) | `4/8` (`86.2 tok/s`, `+47.9%`) | `65.8 / 84.5` PASS | `70.5 / 80.1` PASS | `30,797` | `10,742` (`1,168`) |
 | **`mtp_n3_p065`** (`4096 MiB`) | **`8/8`** (`66.9`, `+30.9%`) | **`5/8`** (**`91.6 tok/s`, `+57.2%`**) | **`67.1 / 92.8`** PASS | **`73.3 / 89.2`** PASS | **`30,797`** | **`10,746` (`1,171`)** |
 
-### C. Additional Compatibility Checks (Vision GPU, `256K`, and Cyber Merged GGUF)
+### C. Additional Compatibility Checks (`4K → 197K` Filled Curve, Vision GPU, `256K`, and Cyber Merged GGUF)
+
+- **Full `4K → 197K` Filled-Context Curve in `256K Q8_0` (`VISION=off`, `--moe-cache-mib 1536`, `mtp_n3_p065` via `run_safe.py`):**
+
+| Filled Context (`target → real`) | Prefill (`Base → MTP`) | Filled Prose (`Base → MTP`) | Filled Code (`MTP`) | Retention (`MTP`) | LCP Hit | Recall | Exec Code | Peak VRAM |
+| :--- | :---: | :---: | ---: | :---: | ---: | :---: | :---: | ---: |
+| **4K** (`4,174 tok`) | `790.6 → 604.0` | `49.0 →` **`57.1`** (`+16.5%`) | **`71.5 tok/s`** | `100.0%` | `2,126` | **OK** | **PASS** | `10,967 MiB` |
+| **32K** (`32,845 tok`) | `950.7 → 838.8` | `48.9 →` **`59.5`** (`+21.7%`) | **`72.9 tok/s`** | `104.2%` | `30,797` | **OK** | **PASS** | `10,826 MiB` |
+| **64K** (`65,772 tok`) | `946.6 → 840.2` | `47.9 →` **`59.5`** (`+24.2%`) | **`71.5 tok/s`** | `104.3%` | `63,724` | **OK** | **PASS** | `10,830 MiB` |
+| **128K** (`131,511 tok`) | `923.4 → 824.9` | `45.8 →` **`55.4`** (`+21.0%`) | **`68.5 tok/s`** | `97.1%` | `129,463` | **OK** | **PASS** | `10,886 MiB` |
+| **192K** (`197,259 tok`) | `893.8 → 802.1` | `43.3 →` **`54.7`** (**`+26.3%`**) | **`62.8 tok/s`** | **`95.9%`** | `195,211` (99.0%) | **OK** | FAIL *(import)* | `10,884 MiB` *(1,026 free)* |
 
 - **128K + Vision (`--mmproj` on GPU) + `mtp_n3_p065` (`2944 MiB` LRU):** **`72.10 tok/s`** (`82.4%` accept), **`10,621 MiB`** peak VRAM (**`1,289 MiB` free** — fits cleanly together!).
+- **`32K / 64K F16` + `mtp_n3_p065`:** `32K` (`5376 MiB` LRU) **`82.6 tok/s`** code / `61.0` prose (`1,419 MiB` free); `64K` (`4608 MiB` LRU) **`81.2 tok/s`** code / `61.1` prose (`1,311 MiB` free).
 - **`256K Q8_0` (`VISION=off`) + `mtp_n3_p065` (`1792 MiB` LRU):** **`70.91 tok/s`** vs `56.78 tok/s` baseline (**`+24.9%`** at 256K!).
 - **Cyber Merged GGUF (`Qwen4-35B-A3B-Cyber-IQ4_XS.gguf`):** does **not** include `blk.40` `nextn` tensors (`llama_init_from_model: model doesn't contain MTP layers`).
-- **Honest tradeoff:** 32K prefill dips slightly (`1,021 → 932 tok/s`, `-8.8%`) due to the MTP layer and `~1.40 GiB` less ClassLRU at 128K — an overwhelming win for **+31% to +65% decode speedup** (`91.6 tok/s` avg coding, peaks >`100 tok/s`, 100% LCP cache reuse).
+- **Honest tradeoff:** prefill dips `-8.8%` to `-11.8%` (`1,021 → 932` @ 32K in 128K; `894 → 802` @ 197K in 256K) due to the MTP layer and smaller ClassLRU — an overwhelming win for **+16% to +65% decode speedup** (`91.6 tok/s` avg coding @ 128K, `54.7–62.8 tok/s` @ 197K filled, 100% LCP cache reuse).
 
 **Integration:** `scripts/run_safe.py` now includes `--mtp auto|on|off` (`MTP=auto|on|off` in `Makefile`), scanning the GGUF header in `< 15 ms` (`detect_gguf_mtp_head`) and auto-enabling `draft-mtp` (`n_max=3, p_min=0.65`, Q8_0 draft KV) **only** on mainline `llama.cpp` + CUDA `> 8.5 GB` + Qwen4 GGUFs containing `nextn.eh_proj.weight` + `>= 1.50 GiB` spare VRAM for ClassLRU after display headroom (auto-disabling cleanly on 6 GB Turing, `ik_llama.cpp`, `256K` + GPU Vision, Cyber merged GGUF, and generic GGUFs).

@@ -1,75 +1,70 @@
-# Guia de Replicação: Adaptando para o SEU Hardware e Modelo
+# Replication Guide: Adapting to Your Hardware & Model
 
-Este guia mostra como usar a metodologia do `qwen4-turing-lab` mesmo que você **não tenha** uma GTX 1660 Super ou queira testar **outro modelo**.
+This guide explains how to apply the `qwen4-turing-lab` methodology to **any GPU (4 GB–24 GB+), macOS Apple Silicon, CPU-only machine, or other GGUF models**.
 
 ---
 
-## 1. Passo 1 — Descubra seus gargalos reais
+## 1. Step 1 — Measure Your Real Hardware Bottlenecks
 
-Rode o diagnóstico do repositório:
+Run the built-in diagnostics first:
 
 ```bash
 make doctor
 make estimate
 ```
 
-Preste atenção em 4 números que definem 90% da sua estratégia:
-1. **VRAM da GPU** e se ela tem **Tensor Cores** (RTX 20+ / Ampere / Ada / Blackwell) ou não (GTX 16xx / Pascal).
-2. **RAM disponível** (não só total — lembre do SO + navegador).
-3. **Tipo de disco:** NVMe (PCIe 3/4/5) suporta streaming do Engram tranquilamente; SATA SSD aguenta com alguma latência; HDD mecânico **não** serve para streaming por token.
-4. **Espaço livre em disco:** para `Qwen4-35B-A3B`, reserve entre **28 GB e 40 GB** dependendo do quant + shard Engram.
+Focus on four numbers that dictate 90% of your configuration:
+1. **Live free GPU VRAM** and architecture (**Ampere+ `SM >= 8.0`** with Tensor Cores → mainline `llama.cpp`; **Turing `SM 7.5`** / 6 GB → `ik_llama.cpp`).
+2. **Available system RAM** (not just total — leave ~6 GB free for your OS/browser/IDE).
+3. **Storage tier:** NVMe (PCIe 3/4/5) streams Qwen4's Engram table effortlessly; SATA SSD works with slight latency; mechanical HDDs are **not** viable for per-token Engram streaming.
+4. **Free disk space:** reserve **28–40 GB** for `Qwen4-35B-A3B` depending on quant + Engram shard.
 
 ---
 
-## 2. Estratégias por perfil de hardware (Qwen4-35B-A3B)
+## 2. Recommended Profiles by Hardware Tier (`Qwen4-35B-A3B`)
 
-| Perfil de Hardware | Quant Recomendado | Onde colocar cada parte | Expectativa realista (decode) |
+| Hardware Tier | Recommended Quant | Placement & Auto Engine | Realistic Decode Expectation |
 | :--- | :--- | :--- | :--- |
-| **4–6 GB VRAM + 16 GB RAM + NVMe** | `UD-IQ2_XXS` (~13–15 GB) + `Engram IQ4_NL` (11.5 GB) | Atenção + shared experts na VRAM; experts em RAM (`-ncmoe` / `-ot`); Engram via `mmap` no NVMe | ~12–25 tok/s (qualidade reduzida em código/lógica) |
-| **6–8 GB VRAM + 32 GB RAM + NVMe** *(ex: GTX 1660 Super / RTX 3060 8GB)* | **`UD-IQ4_XS`** (~21 GB) ou `UD-IQ3_XXS` (~17 GB) + `Engram IQ4_NL` (11.5 GB) | Atenção + shared + KV (`IQ4_NL` >=128K) + **ClassLRU dinâmico** na VRAM; experts na RAM (`--n-cpu-moe 40`); Engram no NVMe (`-dple`) | **~31.5–41.8 tok/s** medidos na 1660 Super (256K a 32K) com 8/8 + 6/6 @ 66K |
-| **12–16 GB VRAM + 32 GB RAM + NVMe** *(ex: RTX 3060 12GB / 4060 Ti 16GB)* | **`UD-IQ4_XS`** (~21 GB) + `Engram IQ4_NL` (11.5 GB) | Atenção + shared + KV `F16`/`Q8_0` + **ClassLRU 4.4–6.8 GB** em todas as 40 camadas (`--n-cpu-moe 40`, `cs=0.92`); Engram no NVMe | **~52.0–56.0 tok/s** medidos na RTX 3060 12 GB (256K `Q8_0` a 32K `F16`, 277 tok/s prefill @ 66K) |
-| **24 GB VRAM + NVMe** *(RTX 3090/4090)* | `UD-IQ4_XS` (~21 GB) + `Engram IQ4_NL` | Backbone inteiro na VRAM; Engram no NVMe/RAM | ~80–140+ tok/s |
-| **Apple Silicon 16 GB Unified** | `UD-IQ2_XXS` + `Engram IQ4_NL` | Atenção + parte dos experts no Metal, resto na CPU (`--n-cpu-moe`); backbone maior que a RAM útil → experts paginados do SSD | lento (um dígito a ~13 tok/s), qualidade reduzida |
-| **Apple Silicon 24–32 GB Unified** | `UD-IQ4_XS` / `UD-Q4_K_XL` + `Engram IQ4_NL` | Memória unificada (alta banda) + Engram via `mmap` SSD | ~35–75 tok/s |
-| **Só CPU + 32 GB RAM + NVMe** | `UD-IQ4_XS` + `Engram IQ4_NL` | Tudo em RAM com AVX2/AVX-512; Engram via `mmap` NVMe | ~8–18 tok/s (prefill lento) |
+| **4–6 GB VRAM + 16 GB RAM + NVMe** | `UD-IQ2_XXS` (~13–15 GB) + `Engram IQ4_NL` | Attention + shared in VRAM; routed experts in RAM (`--n-cpu-moe 40`); Engram via `mmap` on NVMe (`ik_llama.cpp`) | ~12–25 tok/s (noticeable quality loss on code/logic) |
+| **6–8 GB VRAM + 32 GB RAM + NVMe** *(e.g. GTX 1660 SUPER / RTX 3060 8 GB)* | **`UD-IQ4_XS`** (~21 GB) or `UD-IQ3_XXS` (~17 GB) + `Engram IQ4_NL` | `ik_llama.cpp` + SM 7.5 patch; `IQ4_NL` KV + `-ictk q8_0` (`>=128K`) + **ClassLRU (`cs=0.92`)**; Engram on NVMe (`-dple`) | **~31.5–41.8 tok/s** measured on GTX 1660 SUPER (256K → 32K), 8/8 + 6/6 @ 66K |
+| **12–16 GB VRAM + 32 GB RAM + NVMe** *(e.g. RTX 3060 12 GB / 4060 Ti 16 GB)* | **`UD-IQ4_XS`** (~21 GB) + `Engram IQ4_NL` | **mainline `llama.cpp`** + `-ub 2048` + pure `F16`/`Q8_0` KV + **ClassLRU (`cs=0.92`)** + **Adaptive MTP (`draft-mtp`, `n=3, p=0.65`)**; Engram on NVMe | **~61–91.6 tok/s** measured on RTX 3060 12 GB (`128K` coding up to `91.6 tok/s`; `256K` `~71 tok/s` with `VISION=off/cpu`) |
+| **24 GB VRAM + NVMe** *(RTX 3090 / 4090)* | `UD-IQ4_XS` (~21 GB) + `Engram IQ4_NL` | Full backbone resident in VRAM (`--n-cpu-moe 0`); Engram on NVMe/RAM | ~80–150+ tok/s |
+| **Apple Silicon 16 GB Unified** | `UD-IQ2_XXS` + `Engram IQ4_NL` | Mainline `llama.cpp` Metal; backbone exceeds usable RAM so experts page from SSD (prefer a 9B GGUF on 16 GB) | ~3–13 tok/s (`UD-IQ4_XS` measured `3.3–4.0 tok/s` on M1 16 GB) |
+| **Apple Silicon 24–32 GB Unified** | `UD-IQ3_XXS` (24 GB) / `UD-IQ4_XS` (32 GB+) | Mainline `llama.cpp` Metal working set + lazy SSD Engram (`--load-mode mmap --lazy-mode on`) | ~35–75 tok/s |
+| **CPU-Only + 32 GB RAM + NVMe** | `UD-IQ4_XS` + `Engram IQ4_NL` | All layers in RAM (AVX2/AVX-512); Engram via `mmap` NVMe | ~8–18 tok/s (slow prefill) |
 
-### macOS / Apple Silicon na prática
+### macOS / Apple Silicon Details
 
-`make setup` detecta o Mac e compila o **`llama.cpp` mainline com Metal** (o `ik_llama.cpp` e o patch SM 7.5 são para CUDA). O launcher troca automaticamente:
+`make setup` detects macOS and compiles **mainline `llama.cpp` with Metal** (`ik_llama.cpp` and the Turing SM 7.5 patch are CUDA-only). `scripts/run_safe.py` automatically translates:
 
-- `-dple -dexp` → `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU` (Engram lido sob demanda do SSD, conforme o guia Unsloth do Qwen4);
-- orçamento de VRAM → **working set do Metal** (~2/3 da RAM unificada, ou o valor de `sudo sysctl iogpu.wired_limit_mb=...`), com `--n-cpu-moe` calculado para o resto dos experts rodar na CPU;
-- cgroup/`choom` → avisos explícitos (o macOS não tem teto rígido de RAM; acompanhe a *Pressão de memória* no Monitor de Atividade).
+- `-dple -dexp` → `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU` (on-demand SSD Engram streaming);
+- VRAM budget → **Metal working set** (`~2/3` of unified RAM, or `sudo sysctl iogpu.wired_limit_mb=<MB>`), computing `--n-cpu-moe` automatically;
+- Linux cgroup/`choom` → explicit warnings on macOS (monitor *Memory Pressure* in Activity Monitor and keep ~4 GB free for macOS).
 
-Rode `make doctor` e `make dry` para ver o plano exato antes de baixar o modelo.
-
----
-
-## 3. Como replicar o experimento para OUTRO modelo
-
-Se você quiser aplicar o mesmo laboratório a outro modelo (ex.: outro MoE como DeepSeek, Mixtral, Qwen3/Qwen4 menor, ou um modelo denso):
-
-### A. Verifique se vale a pena otimizar para o modelo
-Pergunte-se:
-1. **Ele é MoE (parâmetros ativos << totais)?** Se sim, offload híbrido (VRAM + RAM) + cache de experts na VRAM brilha muito. Se for **denso**, o ganho de engine custom vem mais de fusão de kernels e dequantização do que de streaming/cache.
-2. **Ele tem camadas híbridas/recorrentes (DeltaNet, Mamba/SSM, RWKV)?** Runtimes genéricos frequentemente deixam performance na mesa nessas camadas porque não fundem o estado recorrente em shared memory.
-3. **Ele tem tabelas esparsas de lookup (tipo Engram / PLE)?** Se sim, tirar da RAM via `mmap`/`pread`/`io_uring` no NVMe economiza dezenas de GB instantaneamente.
-
-### B. Fluxo científico mínimo (sem se enganar)
-1. **Escolha o baseline certo para hardware consumer:** comece pelo **`ik_llama.cpp`** (melhor desempenho pronto-pra-uso em offload híbrido MoE) ou `llama.cpp` upstream, compilados com `CMAKE_CUDA_ARCHITECTURES` do seu chip (`75` para GTX 16xx/RTX 20xx, `86` para RTX 30xx, `89` para RTX 40xx). Se trocar de GPU depois, rode **`make rebuild`** para recompilar os kernels nativos sem apagar modelos nem preferências salvas.
-2. **Use `make dry` antes de subir:** inspecione as flags geradas automaticamente (principalmente `-ot per_layer_token_embd=CPU`, `-dple -dexp` para travar o Engram no NVMe e `--n-cpu-moe` calibrado para sua GPU) e evite armadilhas conhecidas como `-rtr` com CUDA híbrido em K-quants.
-3. **Feche uma suite de qualidade fixa** (`eval/prompts.json`) e rode no baseline antes de otimizar qualquer coisa.
-4. **Mude uma variável por vez:**
-   - Quantização (`IQ4_XS` vs `IQ3_XXS` vs `IQ2_XXS`)
-   - Divisão VRAM/RAM (`--n-cpu-moe` / `-ot`)
-   - Engram em NVMe vs RAM (`-dple` / `mmap`)
-   - Kernel customizado vs `ik_llama.cpp` / `llama.cpp`
-5. **Compare sempre 3 métricas juntas:** `prefill tok/s`, `decode tok/s` e **pontuação/sanidade de qualidade**.
+Run `make doctor` and `make dry` to inspect the exact launch plan before downloading weights.
 
 ---
 
-## 4. Checklist de segurança antes de subir seu fork no GitHub
+## 3. Replicating This Lab for Another Model
 
-- Nunca commite arquivos `.gguf`, `.safetensors` ou `.bin` (já bloqueados no `.gitignore`).
-- Nunca commite `.env` com tokens (`HF_TOKEN`, chaves de API).
-- Revise qualquer arquivo em `results/` antes de versionar para garantir que não contenha paths absolutos com seu nome de usuário ou hostname.
+To evaluate another model (e.g. DeepSeek, Mixtral, Nemotron MoE, or a smaller dense GGUF):
+
+### A. Quick Architectural Checklist
+1. **Is it MoE (active parameters << total)?** Hybrid GPU+RAM offload + dynamic VRAM ClassLRU shines here. For **dense** models, gains come primarily from fitting in VRAM (`-ngl 99`), quantization, and kernel fusion.
+2. **Does it have recurrent/linear attention layers (DeltaNet, Mamba/SSM, RWKV)?** Fixed-size state keeps long-context KV cache tiny even on 6–12 GB GPUs.
+3. **Does it have sparse lookup tables (Engram / PLE)?** Offloading them to NVMe via `mmap` / `--lazy-mode on` saves 10+ GB of RAM immediately.
+
+### B. Minimal Scientific Workflow
+1. **Start with the right baseline:** `make setup` compiles mainline `llama.cpp` (`SM >= 8.0` / Metal) or `ik_llama.cpp` (`SM 7.5`) with your exact `CMAKE_CUDA_ARCHITECTURES` (`75` Turing, `86` Ampere, `89` Ada). If you swap GPUs later, run **`make rebuild`** to recompile native kernels without losing models or preferences.
+2. **Always preview with `make dry`:** verify `-ot per_layer_token_embd=CPU`, lazy Engram flags, `--n-cpu-moe`, ClassLRU, and Adaptive MTP — and never combine `-rtr` with hybrid CUDA K-quants in `ik_llama.cpp`.
+3. **Lock a deterministic quality suite first:** run `make quality` and `make quality-code` on the baseline before tuning.
+4. **Change one variable at a time** (quantization, KV type, ClassLRU budget, `cpu-share`, Adaptive MTP `p_min`).
+5. **Always compare all 3 axes together:** `prefill tok/s`, `decode tok/s`, and **verified quality / coding PASS rate**.
+
+---
+
+## 4. Safety Checklist Before Publishing a Fork
+
+- Never commit `.gguf`, `.safetensors`, or `.bin` weights (blocked by `.gitignore` and `.githooks/`).
+- Never commit `.env` or API tokens (`HF_TOKEN`, etc.).
+- Activate repository hooks via `make install-hooks` and run `make privacy-check` before every push.

@@ -1,76 +1,70 @@
-# Arquitetura do Qwen4-35B-A3B e por que uma Engine Customizada pode ganhar velocidade
+# Qwen4-35B-A3B Architecture & Memory-Bandwidth Physics
 
-Este documento explica, em linguagem direta de engenharia, **o que torna o `Qwen4-35B-A3B` diferente** e **de onde vem o ganho real de uma engine especializada** (1 modelo × 1 chip) frente a runtimes genéricos como `llama.cpp`.
+This document explains, in direct engineering terms, **what makes `Qwen4-35B-A3B` architecturally unique** and **where real speed gains come from** on consumer hardware (6–12 GB GPUs + 32 GB DDR4 + NVMe).
 
 ---
 
-## 1. Anatomia do `Qwen4-35B-A3B`
+## 1. Anatomy of `Qwen4-35B-A3B`
 
-O modelo tem ~56–57B parâmetros no total, divididos em peças com perfis de acesso à memória completamente distintos:
+The model has ~56–57B total parameters split into three components with radically different memory access patterns:
 
 ```text
-Token de entrada
+Input token
    │
    ▼
-[1] Tabela Engram (~20.5B | 11.5 GB em IQ4_NL)
-    └─ Lookup esparso de bigramas/trigramas (~16 linhas por token = poucos KB)
-    └─ Quase ZERO compute → ideal para streaming direto do NVMe SSD!
+[1] Engram Table (~20.5B | 10.7–11.5 GiB in IQ4_NL)
+    └─ Sparse bigram/trigram lookup (~16 rows per token = a few KB)
+    └─ Almost ZERO compute -> ideal for direct NVMe SSD streaming!
    │
    ▼
-[2] 40 Camadas do Decoder (10 blocos × [3× Gated DeltaNet + 1× QSA])
-    ├─ Atenção / Recorrência:
-    │   ├─ Gated DeltaNet (30 camadas): estado fixo recorrente (sem KV cache gigante)
-    │   └─ Qwen Sparse Attention (10 camadas): look-back esparso eficiente
+[2] 40 Decoder Layers (10 blocks × [3× Gated DeltaNet + 1× QSA])
+    ├─ Attention / Recurrence:
+    │   ├─ Gated DeltaNet (30 layers): fixed-size recurrent state (no KV bloat)
+    │   └─ Qwen Sparse Attention (10 layers): sparse top-K look-back
     │
-    └─ FFN Mixture-of-Experts (256 experts roteados + 1 shared expert)
-        └─ Ativa só TOP-8 experts + shared (~3B parâmetros ativos por token)
+    └─ Mixture-of-Experts FFN (256 routed experts + 1 shared expert)
+        └─ Activates only Top-8 experts + shared (~3B active parameters/token)
 ```
 
-### A lei física que governa inferência de LLM
+### The Physical Law Governing LLM Decode
 
-No **decode** (geração token a token, batch = 1), LLMs quase nunca são limitados pelo poder de cálculo (FLOPS) — eles são limitados pela **largura de banda de memória (GB/s)**:
+During **decode** (token-by-token generation, batch = 1), LLMs are almost never compute-bound (FLOPS) — they are **memory-bandwidth bound (GB/s)**:
 
 ```text
-tok/s máximo teórico ≈ Largura de Banda (GB/s) ÷ Bytes lidos por token (GB)
+Theoretical max tok/s ≈ Memory Bandwidth (GB/s) ÷ Bytes Read per Token (GB)
 ```
 
-Por isso o `Qwen4-35B-A3B` voa comparado a um modelo denso de 35B:
-- **35B denso em 4-bit:** precisa ler **~18–20 GB por token**. Em DDR4 (40 GB/s), isso dá ~2 tok/s.
-- **35B-A3B (MoE) em 4-bit:** só precisa ler os **~3B ativos ≈ ~1.6–2.0 GB por token**. Na mesma DDR4 (40 GB/s), isso sobe para **~15–22 tok/s** (e na VRAM de uma GTX 1660 Super a 336 GB/s, passaria de 100 tok/s nos blocos que cabem na GPU!).
+That is why `Qwen4-35B-A3B` flies compared to a dense 35B model:
+- **Dense 35B at 4-bit:** must read **~18–20 GB per token**. On DDR4 (~25–40 GB/s), that yields ~2 tok/s.
+- **35B-A3B (MoE) at 4-bit:** reads only **~3B active parameters ≈ ~0.51–1.6 GB per token** (`510 MiB` of routed experts in `UD-IQ4_XS`). On DDR4 that jumps to **~23–33 tok/s**, and once hot experts hit GDDR6 (336–360 GB/s) via dynamic **ClassLRU VRAM caching** (+ **Adaptive MTP** on Ampere+), throughput reaches **41.8 tok/s on 6 GB Turing** and **67–91.6 tok/s on 12 GB Ampere**!
 
 ---
 
-## 2. Por que uma Engine Customizada (1 modelo × 1 chip) pode superar `llama.cpp`?
+## 2. Where Specialization Helps (and Where Dynamic Caching Wins)
 
-O `llama.cpp` é uma obra-prima de engenharia, mas ele precisa suportar **centenas de arquiteturas** em **dezenas de backends** (CUDA, Metal, Vulkan, ROCm, SYCL, AVX2, ARM NEON). Essa generalidade tem custos invisíveis:
+Generic runtimes like `llama.cpp` support hundreds of architectures across dozens of backends (CUDA, Metal, Vulkan, ROCm, SYCL, AVX2, ARM NEON). Specialized tuning targets three levers:
 
-### 1. Fusão agressiva de kernels (Kernel Fusion)
-- Num runtime genérico, operações como `RMSNorm → Projeção → Gate/Activation → Residual` costumam virar vários kernels separados, gravando e relendo tensores intermediários na VRAM global entre cada passo.
-- Numa engine dedicada ao `Qwen4-35B-A3B` para **SM 7.5 (Turing)**:
-  - O estado recorrente do **Gated DeltaNet** pode ficar **residente na shared memory / registradores** do SM durante toda a atualização do passo, eliminando viagens extras à VRAM global.
-  - A dequantização (`IQ4` / `Q4` / `INT8 dp4a`) acontece **on-the-fly dentro dos registradores** antes do produto escalar.
+### 1. Kernel Fusion & On-Chip SRAM
+- Unfused paths write and re-read intermediate tensors (`RMSNorm → Projection → Gate/Activation → Residual`) in global VRAM.
+- Fusing **Gated DeltaNet** recurrent state updates in SM shared memory / registers and doing on-the-fly dequantization (`IQ4` / `Q4` / `INT8 dp4a`) eliminates unnecessary VRAM round-trips.
 
-### 2. Gerenciamento inteligente de memória híbrida (VRAM 6 GB + RAM 32 GB + NVMe)
-Um runtime genérico faz split estático por camada (`-ngl` / `-ncmoe`): "camadas 0..N na GPU, resto na CPU". Mas em MoE, **nem todos os 256 experts são usados com a mesma frequência** (há forte localidade de domínio: em código Python, certos experts disparam repetidamente!).
+### 2. Hybrid 3-Tier Memory Hierarchy (VRAM + RAM + NVMe)
+Static layer splitting (`--n-cpu-moe N`: "pin layers `0..K` on GPU, rest on CPU") wastes VRAM on cold experts inside pinned layers while leaving upper layers completely uncached. Because MoE routing exhibits strong domain locality (coding, prose, JSON repeatedly activate the same subset of experts):
+- **Pinned in VRAM (~2.6–3.4 GB):** 30× Gated DeltaNet + 10× QSA attention, routers, norms, embeddings, and *shared experts* running at full GDDR6 bandwidth (336–360 GB/s).
+- **Dynamic ClassLRU Expert Cache in remaining VRAM:** keeps the hottest experts across **all 40 layers** resident in GDDR6; cache misses fall back to CPU/DDR4 (`--moe-cache-cpu-share 0.92`) instead of flooding PCIe.
+- **Engram streamed from NVMe (`-dple` / `--load-mode mmap --lazy-mode on`):** reads only ~16 rows (~1–2 KB/token) directly from SSD without pinning 11 GiB of system RAM.
 
-Numa engine dedicada para GPU de 6 GB:
-- **Fixos na VRAM (~2–3 GB):** camadas de atenção (Gated DeltaNet + QSA), routers, normas, embeddings principais e *shared experts* (rodando a **336 GB/s**).
-- **Cache dinâmico LRU/LFU de experts na VRAM (~2.5–3 GB restantes):** mantém os experts mais "quentes" da conversa atual na GDDR6 (336 GB/s). Se o router escolhe um expert que está no cache, o custo é quase zero; só os *cache misses* caem para a RAM/CPU.
-- **Engram direto do NVMe (`pread` / `io_uring`):** lê os ~16 vetores de n-grama diretamente do disco com prefetch assíncrono enquanto a camada anterior executa, sem consumir 11.5 GB de RAM nem poluir o page cache do sistema operacional.
-
-### 3. Alinhamento exato ao chip alvo (GTX 1660 Super / TU116 — SM 7.5)
-A GTX 1660 Super tem uma peculiaridade que muita gente esquece:
-- Ela é arquitetura **Turing (SM 7.5)**, **sem Tensor Cores** (diferente das RTX 2060+).
-- Por outro lado, tem **GDDR6 de 336 GB/s**, **FP16 nativo a 2× a taxa do FP32** e instrução **`__dp4a` (4× INT8 MAC em 1 ciclo)**.
-- Uma engine feita sob medida evita caminhos de código pensados para Tensor Cores (`wmma`/`mma`), explorando diretamente `__dp4a` + `half2` + warp-level reductions calibrados para os **22 SMs / 64 KB shared memory** do TU116.
+### 3. Hardware-Aware Micro-Architecture Tuning
+- **Turing (`SM 7.5`, GTX 1660 SUPER):** lacks Tensor Cores, has `336 GB/s` GDDR6, fast FP16, and `__dp4a` (4× INT8 MAC/cycle). Uses `ik_llama.cpp` + `patches/ik_llama_sm75_bf16.patch` + `-ictk q8_0` + `IQ4_NL` KV cache ([GTX_TURING_IK_LLAMA.md](GTX_TURING_IK_LLAMA.md)).
+- **Ampere+ (`SM >= 8.0`, RTX 3060 12 GB+):** has Tensor Cores, `360 GB/s` GDDR6, and PCIe 4.0. Auto-selects mainline `llama.cpp` with `-ub 2048 -b 2048` (3×+ prefill), native ClassLRU, 94–99% LCP prefix-cache reuse, and **Adaptive MTP** ([RTX_AMPERE_MAINLINE.md](RTX_AMPERE_MAINLINE.md)).
 
 ---
 
-## 3. Onde a Engine Customizada NÃO faz milagre (Limites Físicos)
+## 3. Hard Physical Limits (Where Code Cannot Cheat Silicon)
 
-Honestidade técnica é parte do experimento. Mesmo com o melhor código C/CUDA do mundo, existem limites físicos intransponíveis:
+Honest engineering means respecting physical ceilings (measured directly via `make roofline` in [PHASE2_VERDICT.md](PHASE2_VERDICT.md)):
 
-1. **Teto de banda da RAM (DDR4):** para qualquer expert que não couber no cache da VRAM e precisar rodar na CPU, você **nunca** vai ultrapassar `Banda real DDR4 ÷ Bytes dos experts em RAM`.
-2. **Teto do PCIe 3.0 x16 (~12 GB/s):** puxar pesos da RAM para a GPU via PCIe a cada token é **mais lento** do que calcular direto na CPU (DDR4 ~35–45 GB/s). Ou seja: na GPU, só compensa transferir um expert pelo PCIe se ele for **reutilizado** em vários tokens (cache LRU/LFU) ou durante **prefill em batch**!
-3. **Sem Tensor Cores no Prefill:** em prompts muito grandes (ex.: 16k+ tokens), uma RTX com Tensor Cores sempre vai esmagar uma GTX 1660 Super no *prompt processing* (compute-bound).
-4. **Qualidade vs. Quantização:** comprimir um modelo para 1–2 bits libera RAM e sobe `tok/s`, mas degrada lógica, matemática e geração de código. Por isso este repositório sempre mede **velocidade + qualidade juntos**.
+1. **DDR4 bandwidth ceiling:** any routed expert that misses the VRAM cache and runs on CPU can never exceed `Real DDR4 Bandwidth ÷ Active Miss Bytes`.
+2. **PCIe bandwidth trap:** PCIe 3.0 x16 (~12 GB/s) — and even PCIe 4.0 x16 (~24 GB/s) — is slower than local dual-channel DDR4 (`24.4–32.6 GB/s` measured). Uploading every missed expert over PCIe (`cpu-share 0.0`) throttles decode; executing 92% of misses on DDR4 (`--moe-cache-cpu-share 0.92`) unlocks massive speedups while promoting only hot experts into GDDR6.
+3. **Compute-bound long prefill without Tensor Cores:** on long prompts (`16K–197K` tokens), Ampere+ Tensor Cores (`884–1,572 tok/s`) decisively outpace Turing GTX cards (`92–123 tok/s`).
+4. **Quality vs. Quantization:** aggressive 1–2 bit compression boosts `tok/s` at the cost of logic, math, and coding reliability — which is why this lab always pairs throughput with deterministic quality and executable coding benchmarks (`make quality`, `make quality-long`, `make quality-code`).

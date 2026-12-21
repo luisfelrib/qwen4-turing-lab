@@ -12,7 +12,7 @@
   - macOS Apple Silicon: mainline `llama.cpp` + Metal, `--load-mode mmap --lazy-mode on`, unified-memory budgeting in `scripts/platform_utils.py`.
   - Generic (non-Qwen4) GGUFs: never emit `-dple`, `-dexp`, `-ictk`, `--n-cpu-moe`, ClassLRU, or `--spec-type draft-mtp`, and never inherit Qwen4's saved `128K`/`256K` context unless `--ctx` is explicitly passed.
 - **UX philosophy:** One context choice → best validated KV + Indexer + ClassLRU preset. Avoid adding fragile micro-config toggles that allow broken VRAM combinations.
-- **Language:** Keep `README.md`, `AGENTS.md`, commit messages, and new UI defaults in **English** (auto-detecting `pt_*` locale in GUI/tray components when appropriate).
+- **Language:** Keep **all** repository Markdown documentation (`README.md`, `AGENTS.md`, `docs/*.md`, `engine/README.md`), commit messages, and new UI defaults in **English** (auto-detecting `pt_*` locale only inside interactive GUI/TUI components like `tray_app.py`, `setup_wizard.py`, `chat_tui.py`).
 
 ## Key Files
 - `scripts/run_safe.py` — VRAM/RAM guardrails, KV/indexer presets (`resolve_kv_types`), ClassLRU-first + static-layer deduction (`compute_auto_moe_cache_mib`, `estimate_static_moe_gb`, `resolve_moe_cache_cpu_share`), Adaptive MTP (`detect_gguf_mtp_head`, `estimate_mtp_vram_gb`, `resolve_mtp_config`), Vision (`find_mmproj_path`, `resolve_vision_config`), `.built_cuda_arch` mismatch warnings (`detect_built_cuda_arch`), `--alias`, cgroup v2 (`MemorySwapMax=0`), port fallback.

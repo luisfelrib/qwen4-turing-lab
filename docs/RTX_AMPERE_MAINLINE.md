@@ -63,17 +63,19 @@ Measured with `-ub 2048 -b 2048`, `--n-cpu-moe 40`, `--moe-cache-cpu-share 0.92`
 
 *(Honest tradeoff: 32K prefill dips `-8.8%` from `1,021 → 932 tok/s` due to the MTP layer and smaller ClassLRU — negligible compared to `+31%` to `+65%` decode gains.)*
 
-### 2. Real Filled-Context Degradation Curve (`4K → 197K` in `256K Q8_0`, No MTP Baseline)
+### 2. Real Filled-Context Degradation Curve (`4K → 197K` in `256K Q8_0`: Baseline vs. Adaptive MTP)
 
-Measured via `make context-curve` (`-c 262144 -ctk q8_0 -ctv q8_0 -ub 2048 -b 2048 --moe-cache-mib 3584 --moe-cache-cpu-share 0.92`):
+Measured via `make context-curve` (`-c 262144 -ctk q8_0 -ctv q8_0 -ub 2048 -b 2048 --moe-cache-cpu-share 0.92`, `VISION=off`) comparing **No-MTP baseline (`3584 MiB` LRU)** vs. **Adaptive MTP `n=3, p=0.65` (`1536 MiB` LRU, auto-configured by `run_safe.py`)**:
 
-| Filled Context (`target → real`) | Prefill | **Decode (KV Filled)** | Speed Retention | Prefix Cache Hit | Executable Code | Recall / Hallucination | Peak VRAM |
-| :--- | ---: | ---: | :---: | ---: | :---: | :---: | ---: |
-| **4K** (`4,174 tok`) | `790.6 tok/s` | **`49.0 tok/s`** | `100.0%` | `2,126` | **PASS** | **OK** | `10,802 MiB` |
-| **32K** (`32,845 tok`) | `950.7 tok/s` | **`48.9 tok/s`** | `99.9%` | `30,797` | **PASS** | **OK** | `10,802 MiB` |
-| **64K** (`65,772 tok`) | `946.6 tok/s` | **`47.9 tok/s`** | `97.8%` | `63,724` | **PASS** | **OK** | `10,802 MiB` |
-| **128K** (`131,511 tok`) | `923.4 tok/s` | **`45.8 tok/s`** | `93.5%` | `129,463` | **PASS** | **OK** | `10,830 MiB` |
-| **192K** (`197,259 tok`) | **`893.8 tok/s`** | **`43.3 tok/s`** | **`88.4%`** | **`195,211` (99.0%)** | **PASS** | **OK** | `10,830 MiB` |
+| Filled Context (`target → real`) | Prefill (`Base → MTP`) | **Filled Prose Decode (`Base → MTP`)** | **Filled Code Decode (`MTP`)** | MTP Retention | LCP Cache Hit | Recall | Exec Code (`Base / MTP`) | Peak VRAM (`MTP`) |
+| :--- | :---: | :---: | ---: | :---: | ---: | :---: | :---: | ---: |
+| **4K** (`4,174 tok`) | `790.6 → 604.0` | `49.0 →` **`57.1 tok/s`** (`+16.5%`) | **`71.5 tok/s`** | `100.0%` | `2,126` | **OK** | PASS / **PASS** | `10,967 MiB` |
+| **32K** (`32,845 tok`) | `950.7 → 838.8` | `48.9 →` **`59.5 tok/s`** (`+21.7%`) | **`72.9 tok/s`** | `104.2%` | `30,797` | **OK** | PASS / **PASS** | `10,826 MiB` |
+| **64K** (`65,772 tok`) | `946.6 → 840.2` | `47.9 →` **`59.5 tok/s`** (`+24.2%`) | **`71.5 tok/s`** | `104.3%` | `63,724` | **OK** | PASS / **PASS** | `10,830 MiB` |
+| **128K** (`131,511 tok`) | `923.4 → 824.9` | `45.8 →` **`55.4 tok/s`** (`+21.0%`) | **`68.5 tok/s`** | `97.1%` | `129,463` | **OK** | PASS / **PASS** | `10,886 MiB` |
+| **192K** (`197,259 tok`) | `893.8 → 802.1` | `43.3 →` **`54.7 tok/s`** (**`+26.3%`**) | **`62.8 tok/s`** | **`95.9%`** | **`195,211` (99.0%)** | **OK** | PASS / FAIL* | **`10,884 MiB`** *(1,026 free)* |
+
+*(Honest note: with Adaptive MTP enabled at `197K` filled tokens, prose holds **54.7 tok/s (`95.9%` retention)** and code holds **62.8 tok/s**, with **100% identical LCP prefix reuse (`195,211` tokens)**, **5/5 factual recall**, zero rejected-RFC hallucinations, and **1,026 MiB free VRAM**. \*At `192K`, the MTP run imported `from services.quota.constants import ...` from the synthetic repo instead of inlining constants in the standalone test snippet; `4K–128K` passed 4/4 executable code tests and the no-MTP run passed 5/5.)*
 
 ### 3. Mainline `llama.cpp` vs. `ik_llama.cpp` Head-to-Head A/B (`128K Q8_0`, No MTP)
 
