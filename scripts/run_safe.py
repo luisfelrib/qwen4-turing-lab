@@ -242,7 +242,8 @@ MMPROJ_DEFAULT_PATH = MMPROJ_DEFAULT_DIR / "mmproj-BF16.gguf"
 MMPROJ_VRAM_GB = 1.20
 MTP_MODE_CHOICES = ("auto", "on", "off")
 MTP_DEFAULT_N_MAX = 3
-MTP_DEFAULT_P_MIN = "0.65"
+MTP_DEFAULT_P_MIN = "0.00"
+MTP_DEFAULT_SAMPLING = "probabilistic"
 
 
 def detect_gguf_mtp_head(model_path: Path, max_scan_bytes: int = 24 * 1024 * 1024) -> bool:
@@ -987,6 +988,7 @@ def build_command(
     mtp_enabled: bool = False,
     mtp_n_max: int = MTP_DEFAULT_N_MAX,
     mtp_p_min: str = MTP_DEFAULT_P_MIN,
+    mtp_sampling: str = MTP_DEFAULT_SAMPLING,
 ) -> Tuple[List[str], List[Tuple[str, str]]]:
     """Monta comando seguro + lista explicativa (flag, motivo)."""
     # Quando o binario ainda nao existe (dry-run), usa conjunto padrao do engine alvo
@@ -1047,6 +1049,7 @@ def build_command(
             "--spec-type",
             "--spec-draft-n-max",
             "--spec-draft-p-min",
+            "--spec-draft-sampling",
             "--spec-draft-type-k",
             "--spec-draft-type-v",
             "--lora",
@@ -1225,7 +1228,7 @@ def build_command(
             )
         )
 
-    # Adaptive MTP (draft-mtp embutido blk.40 no mainline llama.cpp): +31% a +65% no decode com p_min=0.65
+    # Adaptive MTP (draft-mtp embutido blk.40 no mainline llama.cpp): probabilistic + p_min=0.00 acelera chat temp=0.8 e coding
     already_spec = any(f in extra_args for f in ("--spec-type", "-md", "--model-draft", "--spec-draft-model"))
     if (
         qwen4
@@ -1246,12 +1249,14 @@ def build_command(
                 str(mtp_p_min),
             ]
         )
+        if mtp_sampling and has_flag("--spec-draft-sampling"):
+            cmd.extend(["--spec-draft-sampling", str(mtp_sampling)])
         if has_flag("--spec-draft-type-k") and has_flag("--spec-draft-type-v"):
             cmd.extend(["--spec-draft-type-k", "q8_0", "--spec-draft-type-v", "q8_0"])
         explanations.append(
             (
-                f"--spec-type draft-mtp (n={mtp_n_max}, p>={mtp_p_min})",
-                "TURBO ADAPTIVE MTP (mainline): usa blk.40 embutido com gate de confianca (+31% a +65% decode; 89-92 tok/s em coding, LCP intacto).",
+                f"--spec-type draft-mtp (n={mtp_n_max}, {mtp_sampling}, p>={mtp_p_min})",
+                "TURBO ADAPTIVE MTP (mainline): blk.40 embutido com rejection sampling (62-95 tok/s em 128K; 56-68 tok/s em 256K; LCP intacto).",
             )
         )
 

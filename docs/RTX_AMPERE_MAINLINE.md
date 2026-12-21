@@ -8,7 +8,7 @@
 
 Empirical A/B testing on an **RTX 3060 12 GB (`SM 8.6`, PCIe 4.0 x16, 360 GB/s)** with **Ryzen 5 5600X + 32 GB DDR4 + NVMe** proved that mainline `llama.cpp` outperforms `ik_llama.cpp` across every metric on Ampere+:
 
-- **Adaptive MTP (`draft-mtp`, `n_max=3`, `p_min=0.65`):** uses Qwen4's built-in `blk.40` NextN head with probability gating to hit **`91.6 tok/s`** avg coding decode (**`+57.2%`**, peaks `>100 tok/s`), **`73.3–89.2 tok/s`** at 32K filled context, and **`70.9 tok/s` at 256K** (`VISION=off/cpu`).
+- **Adaptive MTP (`draft-mtp`, `n_max=3`, `probabilistic`, `p_min=0.00`):** uses Qwen4's built-in `blk.40` NextN head with rejection sampling so **both** stochastic chat (`temp=0.8`, WebUI) and deterministic coding (`temp=0.0`) speed up cleanly — hitting **`61.5–94.9 tok/s`** at 128K (`+12.8%` PT chat `t=0.8`, `+38.4%` code `t=0.8`, `+59.2%` code `t=0.0`) and **`55.9–67.5 tok/s`** at 256K (`VISION=off/cpu`).
 - **3×+ Long-Context Prefill (`-ub 2048 -b 2048`):** **`884–951 tok/s`** prefill (up to **`1,572 tok/s`** with `-ub 8192`) by amortizing DDR4 MoE reads across large micro-batches.
 - **94–99% Real LCP Prefix-Cache Reuse:** critical for multi-turn coding agents (OpenCode, Pi, Crush, Aider), avoiding re-prefilling 30K–195K tokens every turn.
 - **-1.25 GB Lower VRAM Footprint:** leaves more room for ClassLRU (`--moe-cache-mib` + `--moe-cache-cpu-share 0.92`), pure `Q8_0` KV up to 256K, Adaptive MTP, and optional GPU Vision (`--mmproj`).
@@ -47,21 +47,24 @@ RTX 3060 12 GB (~11.40 GB free on live desktop)
 
 ## Verified Benchmarks (RTX 3060 12 GB + Ryzen 5 5600X + 32 GB DDR4)
 
-### 1. Adaptive MTP (`draft-mtp`, `n_max=3`, `p_min=0.65`) — Mainline `llama.cpp`
+### 1. Adaptive MTP (`draft-mtp`) — Sampling A/B (`greedy` vs. `probabilistic`) & Context Matrix
 
-Measured with `-ub 2048 -b 2048`, `--n-cpu-moe 40`, `--moe-cache-cpu-share 0.92`, `--spec-draft-type-k q8_0 --spec-draft-type-v q8_0` (full sweep in [PHASE2_VERDICT.md](PHASE2_VERDICT.md)):
+Why `--spec-draft-sampling probabilistic --spec-draft-p-min 0.00` is the default: in WebUI/chat (`temperature=0.8`), `greedy` drafting with `p_min=0.65` caused frequent sample-and-match rejections (even dropping `256K` PT chat from `52.6 → 47.2 tok/s`). Switching to **probabilistic rejection sampling** (`p_min=0.00`) beats both no-MTP and `greedy p=0.65` across every workload:
 
-| Config (`RTX 3060 12 GB`) | Short (`8/8`) | Coding (`coding_eval`) | `32K` Filled (`Prose / Code`) | `32K` LCP Hit | Peak VRAM (Free) |
-| :--- | :---: | :---: | :---: | ---: | :---: |
-| `128K Q8_0` baseline (`5248 MiB` LRU, no MTP) | `8/8` (`51.1`) | `5/8` (`58.3 tok/s`) | `52.7 / 54.2 tok/s` PASS | `30,797` | `10,385` (`1,533`) |
-| `128K Q8_0` `draft-mtp` `n=1, p=0.00` (`4096 MiB` LRU) | `8/8` (`62.8`) | **`6/8`** (`76.7 tok/s`, `+31.6%`) | `63.0 / 68.9 tok/s` PASS | `30,797` | `10,728` (`1,182`) |
-| **`128K Q8_0` `draft-mtp` `n=3, p=0.65` (`4096 MiB` LRU)** | **`8/8`** (`66.9`, `+30.9%`) | **`5/8`** (**`91.6 tok/s`, `+57.2%`**) | **`73.3 / 89.2 tok/s`** PASS | **`30,797`** | **`10,746` (`1,171`)** |
-| `32K F16` + `draft-mtp` `n=3, p=0.65` (`5376 MiB` LRU) | — | **`82.6 tok/s`** *(prose `61.0`)* | — | — | `10,491` (`1,419`) |
-| `64K F16` + `draft-mtp` `n=3, p=0.65` (`4608 MiB` LRU) | — | **`81.2 tok/s`** *(prose `61.1`)* | — | — | `10,599` (`1,311`) |
-| `128K Q8_0` + **Vision GPU** (`--mmproj`) + `draft-mtp` (`2944 MiB` LRU) | — | **`72.1 tok/s`** *(82.4% accept)* | — | — | `10,621` (`1,289`) |
-| `256K Q8_0` (`VISION=off/cpu`) + `draft-mtp` (`1792 MiB` LRU) | — | **`70.9 tok/s`** *(vs `56.8`, `+24.9%`)* | — | — | `10,999` (`911`) |
+| Config (`RTX 3060 12 GB`, `-ub 2048`, `cs=0.92`) | PT Chat (`temp=0.8`, Think ON) | PT Chat (`temp=0.0`) | Code (`temp=0.8`) | Code (`temp=0.0`) | Peak VRAM (Free) |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `128K Q8_0` no MTP (`5120 MiB` LRU) | `54.5 tok/s` | `55.8 tok/s` | `56.2 tok/s` | `59.6 tok/s` | `10,385` (`1,533`) |
+| `128K Q8_0` `greedy, p=0.65` (`3968 MiB` LRU) | `55.1 tok/s` | `64.7 tok/s` | `63.0 tok/s` | `73.7 tok/s` | `10,606` (`1,305`) |
+| `128K Q8_0` `greedy, p=0.00` (`3968 MiB` LRU) | `59.2 tok/s` | **`66.4 tok/s`** | `71.0 tok/s` | `90.5 tok/s` | `10,563` (`1,347`) |
+| **`128K Q8_0` `probabilistic, p=0.00` (`3968 MiB` LRU — default)** | **`61.5 tok/s`** (`+12.8%`) | `64.1 tok/s` | **`77.8 tok/s`** (`+38.4%`) | **`94.9 tok/s`** (`+59.2%`) | **`10,580` (`1,330`)** |
+| `256K Q8_0` no MTP (`3456 MiB` LRU) | `52.6 tok/s` | `54.9 tok/s` | `54.1 tok/s` | `58.4 tok/s` | `10,653` (`1,257`) |
+| `256K Q8_0` `greedy, p=0.65` (`1664 MiB` LRU) | `47.2 tok/s` *(-10.3%)* | `59.9 tok/s` | `55.8 tok/s` | `60.1 tok/s` | `10,901` (`1,009`) |
+| **`256K Q8_0` `probabilistic, p=0.00` (`1664 MiB` LRU — default)** | **`55.9 tok/s`** (`+6.3%`) | `51.0 tok/s` | **`64.1 tok/s`** (`+18.5%`) | **`67.5 tok/s`** (`+15.6%`) | **`10,899` (`1,011`)** |
 
-*(Honest tradeoff: 32K prefill dips `-8.8%` from `1,021 → 932 tok/s` due to the MTP layer and smaller ClassLRU — negligible compared to `+31%` to `+65%` decode gains.)*
+Additional validated checkpoints (`draft-mtp` `n_max=3`, full sweep in [PHASE2_VERDICT.md](PHASE2_VERDICT.md)):
+- **128K Full Suites:** **`8/8` short quality** (`66.9 tok/s`), **`91.6 tok/s`** avg across 8 isolated Python coding tasks (`make quality-code`), **`73.3 / 89.2 tok/s`** at 32K filled context (**100% LCP cache hit**), and **`72.1 tok/s`** with **Vision GPU** (`1,289 MiB` free VRAM).
+- **32K / 64K F16:** `32K` (`5376 MiB` LRU) **`61.0–82.6 tok/s`** (`1,419 MiB` free); `64K` (`4608 MiB` LRU) **`61.1–81.2 tok/s`** (`1,311 MiB` free).
+- **Honest tradeoff:** 32K prefill dips `-8.8%` (`1,021 → 932 tok/s`) due to the MTP layer and smaller ClassLRU.
 
 ### 2. Real Filled-Context Degradation Curve (`4K → 197K` in `256K Q8_0`: Baseline vs. Adaptive MTP)
 

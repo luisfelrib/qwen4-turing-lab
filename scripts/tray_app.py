@@ -59,7 +59,8 @@ CTX_PRESETS: List[Tuple[int, str, str]] = [
 ]
 
 # Velocidades medidas reais no laboratorio por GPU (Qwen4-35B-A3B UD-IQ4_XS, ClassLRU auto, cs=0.92).
-# RTX 3060 12 GB usa mainline llama.cpp + Adaptive MTP (n=3, p=0.65, Vision OFF): ~61-92 tok/s (exibindo media conservadora).
+# RTX 3060 12 GB usa mainline llama.cpp + Adaptive MTP (n=3, probabilistic, p=0.00, Vision OFF):
+# faixa honesta (chat temp=0.8 -> coding temp=0.0) medida em PT/EN.
 # Apenas GPUs efetivamente benchmarkadas entram aqui; outras GPUs exibem o orcamento real de KV + ClassLRU.
 BENCHMARKED_GPU_SPEEDS: List[Tuple[str, float, float, Dict[int, str]]] = [
     (
@@ -67,10 +68,10 @@ BENCHMARKED_GPU_SPEEDS: List[Tuple[str, float, float, Dict[int, str]]] = [
         10.0,
         14.0,
         {
-            32768: "~72 tok/s",
-            65536: "~71 tok/s",
-            131072: "~75 tok/s",
-            262144: "~71 tok/s",
+            32768: "~62-85 t/s",
+            65536: "~61-84 t/s",
+            131072: "~62-95 t/s",
+            262144: "~56-68 t/s",
         },
     ),
     (
@@ -298,11 +299,11 @@ def build_tray_vision_strings(
                 "title": "Vision (Imagens)",
                 "pill": "⚠ sem MTP",
                 "pill_warn": True,
-                "sub_off": "Prints/imagens · OFF mantem MTP (~71 tok/s)",
+                "sub_off": "Prints/imagens · OFF mantem MTP (~56-68 t/s)",
                 "sub_on": "⚠ GPU (~1.2 GB) · MTP desligado em 256K",
                 "tooltip": (
                     "Vision multimodal (mmproj-BF16.gguf) para ler imagens e screenshots.\n"
-                    "• OFF (padrao): 0 MiB VRAM/RAM, libera MTP (~71 tok/s em 256K) e OpenCode somente texto.\n"
+                    "• OFF (padrao): 0 MiB VRAM/RAM, libera MTP (~56-68 tok/s em 256K) e OpenCode somente texto.\n"
                     "• ON: carrega na GPU (~1.20 GiB VRAM, ~2s/print) e ativa imagens no OpenCode.\n"
                     "⚠ Em 256K, ligar Vision na GPU desativa o Adaptive MTP para preservar folga do monitor."
                 ),
@@ -322,11 +323,11 @@ def build_tray_vision_strings(
             "title": "Vision (Images)",
             "pill": "⚠ no MTP",
             "pill_warn": True,
-            "sub_off": "Screenshots/images · OFF keeps MTP (~71 tok/s)",
+            "sub_off": "Screenshots/images · OFF keeps MTP (~56-68 t/s)",
             "sub_on": "⚠ GPU (~1.2 GB) · MTP disabled @ 256K",
             "tooltip": (
                 "Multimodal Vision (mmproj-BF16.gguf) for screenshots and images.\n"
-                "• OFF (default): 0 MiB VRAM/RAM, keeps Adaptive MTP (~71 tok/s @ 256K) and text-only OpenCode.\n"
+                "• OFF (default): 0 MiB VRAM/RAM, keeps Adaptive MTP (~56-68 tok/s @ 256K) and text-only OpenCode.\n"
                 "• ON: loads on GPU (~1.20 GiB VRAM, ~2s/shot) and enables image input in OpenCode.\n"
                 "⚠ At 256K, GPU Vision auto-disables Adaptive MTP to keep display headroom safe."
             ),
@@ -353,7 +354,7 @@ def build_tray_vision_strings(
                 "sub_on": "📷 Ativo na GPU (~2s/print · MTP ON)",
                 "tooltip": (
                     "Vision multimodal (mmproj-BF16.gguf) para ler imagens e screenshots.\n"
-                    "• OFF (padrao): 0 MiB VRAM/RAM, ClassLRU maximo + MTP (~91 tok/s em 128K).\n"
+                    "• OFF (padrao): 0 MiB VRAM/RAM, ClassLRU maximo + MTP (~62-95 tok/s em 128K).\n"
                     "• ON: carrega na GPU (~1.20 GiB VRAM, ~2s/print HD, MTP segue ativo ~72 tok/s) e ativa imagens no OpenCode."
                 ),
                 "menu_off": "Vision (Imagens) · [OFF] (📷 ~1.2 GB)",
@@ -376,7 +377,7 @@ def build_tray_vision_strings(
             "sub_on": "📷 GPU active (~2s/shot · MTP ON)",
             "tooltip": (
                 "Multimodal Vision (mmproj-BF16.gguf) for screenshots and images.\n"
-                "• OFF (default): 0 MiB VRAM/RAM, max ClassLRU + MTP (~91 tok/s @ 128K).\n"
+                "• OFF (default): 0 MiB VRAM/RAM, max ClassLRU + MTP (~62-95 tok/s @ 128K).\n"
                 "• ON: loads on GPU (~1.20 GiB VRAM, ~2s HD shot, MTP stays ON ~72 tok/s) and enables image input in OpenCode."
             ),
             "menu_off": "Vision (Images) · [OFF] (📷 ~1.2 GB)",

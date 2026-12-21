@@ -391,10 +391,10 @@ class TestSlice2ArchAndUi(unittest.TestCase):
             presets = tray_app.build_tray_ctx_presets(gpu, lang=lang)
             self.assertEqual([p[0] for p in presets], [32768, 65536, 131072, 262144])
             by_ctx = {ctx: (title, sub, badge) for ctx, title, sub, badge in presets}
-            self.assertEqual(by_ctx[32768][2], "~72 tok/s")
-            self.assertEqual(by_ctx[65536][2], "~71 tok/s")
-            self.assertEqual(by_ctx[131072][2], "~75 tok/s")
-            self.assertEqual(by_ctx[262144][2], "~71 tok/s")
+            self.assertEqual(by_ctx[32768][2], "~62-85 t/s")
+            self.assertEqual(by_ctx[65536][2], "~61-84 t/s")
+            self.assertEqual(by_ctx[131072][2], "~62-95 t/s")
+            self.assertEqual(by_ctx[262144][2], "~56-68 t/s")
             for ctx, _title, sub, badge in presets:
                 self.assertIn("MTP", sub)
                 self.assertNotIn("~31.5 tok/s", badge)
@@ -869,7 +869,19 @@ class TestSlice2ArchAndUi(unittest.TestCase):
                 ubatch_size=2048,
                 mtp_enabled=True,
             )
-            for req in ("--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "--spec-draft-p-min", "0.65", "--spec-draft-type-k", "q8_0", "--spec-draft-type-v"):
+            for req in (
+                "--spec-type",
+                "draft-mtp",
+                "--spec-draft-n-max",
+                "3",
+                "--spec-draft-p-min",
+                "0.00",
+                "--spec-draft-sampling",
+                "probabilistic",
+                "--spec-draft-type-k",
+                "q8_0",
+                "--spec-draft-type-v",
+            ):
                 self.assertIn(req, cmd_mtp)
 
             cmd_off, _ = run_safe.build_command(
