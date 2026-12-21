@@ -59,6 +59,7 @@ CTX_PRESETS: List[Tuple[int, str, str]] = [
 ]
 
 # Velocidades medidas reais no laboratorio por GPU (Qwen4-35B-A3B UD-IQ4_XS, ClassLRU auto, cs=0.92).
+# RTX 3060 12 GB usa mainline llama.cpp + Adaptive MTP (n=3, p=0.65, Vision OFF): ~61-92 tok/s (exibindo media conservadora).
 # Apenas GPUs efetivamente benchmarkadas entram aqui; outras GPUs exibem o orcamento real de KV + ClassLRU.
 BENCHMARKED_GPU_SPEEDS: List[Tuple[str, float, float, Dict[int, str]]] = [
     (
@@ -66,10 +67,10 @@ BENCHMARKED_GPU_SPEEDS: List[Tuple[str, float, float, Dict[int, str]]] = [
         10.0,
         14.0,
         {
-            32768: "~55 tok/s",
-            65536: "~54 tok/s",
-            131072: "~53 tok/s",
-            262144: "~52 tok/s",
+            32768: "~72 tok/s",
+            65536: "~71 tok/s",
+            131072: "~75 tok/s",
+            262144: "~71 tok/s",
         },
     ),
     (
@@ -534,7 +535,14 @@ def build_tray_ctx_presets(gpu: Any, lang: str = "en") -> List[Tuple[int, str, s
 
     if str(SCRIPT_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPT_DIR))
-    from run_safe import QWEN4_TOTAL_LAYERS, compute_auto_moe_cache_mib, resolve_kv_types  # noqa: E402
+    from run_safe import (  # noqa: E402
+        QWEN4_TOTAL_LAYERS,
+        compute_auto_moe_cache_mib,
+        preferred_engine_for_gpu,
+        resolve_kv_types,
+        resolve_mtp_config,
+        resolve_ubatch_size,
+    )
 
     is_pt = str(lang).lower().startswith("pt")
     bench_speeds = lookup_benchmarked_speeds(gpu)
@@ -547,22 +555,49 @@ def build_tray_ctx_presets(gpu: Any, lang: str = "en") -> List[Tuple[int, str, s
 
         sim_gpu = replace(gpu, vram_free_gb=eff_free)
 
+    pref_engine = preferred_engine_for_gpu(sim_gpu)
+    ubatch_size = resolve_ubatch_size(sim_gpu, pref_engine, qwen4=True)
+
     for ctx_val, key_prefix, _legacy_speed in CTX_PRESETS:
         title = tr[f"{key_prefix}_title"]
         ctk, _ctv, _ictk, _ = resolve_kv_types(ctx_val, gpu.vram_gb, kv_profile="auto", backend="cuda", qwen4=True)
-        cache_mib = compute_auto_moe_cache_mib(sim_gpu, ctx_val, QWEN4_TOTAL_LAYERS, False, kv_profile="auto")
+        mtp_on, mtp_gb, _mtp_mode, _mtp_err = resolve_mtp_config(
+            sim_gpu,
+            ctx_val,
+            "auto",
+            QWEN4_TOTAL_LAYERS,
+            21.5,
+            pref_engine,
+            ubatch_size,
+            has_mtp_head=(pref_engine == "llama.cpp"),
+            mtp_mode="auto",
+            qwen4=True,
+        )
+        cache_mib = compute_auto_moe_cache_mib(
+            sim_gpu,
+            ctx_val,
+            QWEN4_TOTAL_LAYERS,
+            False,
+            kv_profile="auto",
+            engine_kind=pref_engine,
+            ubatch_size=ubatch_size,
+            extra_core_gb=mtp_gb,
+        )
 
         kv_short = "F16" if ctk is None else ("Q8" if ctk == "q8_0" else ("IQ4" if ctk == "iq4_nl" else ctk.upper()))
         lru_gb = cache_mib / 1024.0
+        mtp_sfx = " + MTP" if mtp_on else ""
 
         if bench_speeds and ctx_val in bench_speeds:
             badge = bench_speeds[ctx_val]
             if cache_mib > 0:
-                sub = f"{kv_short} · {lru_gb:.1f}G LRU"
+                sub = f"{kv_short} · {lru_gb:.1f}G{mtp_sfx}" if mtp_on else f"{kv_short} · {lru_gb:.1f}G LRU"
             else:
                 sub = f"{kv_short} inteiro VRAM" if is_pt else f"Full {kv_short} in VRAM"
         elif cache_mib > 0:
-            sub = f"KV {kv_short} + ClassLRU" if is_pt else f"{kv_short} KV + ClassLRU"
+            sub = (
+                f"KV {kv_short} + LRU{mtp_sfx}" if is_pt else f"{kv_short} KV + LRU{mtp_sfx}"
+            ) if mtp_on else (f"KV {kv_short} + ClassLRU" if is_pt else f"{kv_short} KV + ClassLRU")
             badge = f"{kv_short} · {lru_gb:.1f}G LRU"
         else:
             sub = f"{kv_short} inteiro VRAM" if is_pt else f"Full {kv_short} in VRAM"

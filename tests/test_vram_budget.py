@@ -391,11 +391,12 @@ class TestSlice2ArchAndUi(unittest.TestCase):
             presets = tray_app.build_tray_ctx_presets(gpu, lang=lang)
             self.assertEqual([p[0] for p in presets], [32768, 65536, 131072, 262144])
             by_ctx = {ctx: (title, sub, badge) for ctx, title, sub, badge in presets}
-            self.assertEqual(by_ctx[32768][2], "~55 tok/s")
-            self.assertEqual(by_ctx[65536][2], "~54 tok/s")
-            self.assertEqual(by_ctx[131072][2], "~53 tok/s")
-            self.assertEqual(by_ctx[262144][2], "~52 tok/s")
+            self.assertEqual(by_ctx[32768][2], "~72 tok/s")
+            self.assertEqual(by_ctx[65536][2], "~71 tok/s")
+            self.assertEqual(by_ctx[131072][2], "~75 tok/s")
+            self.assertEqual(by_ctx[262144][2], "~71 tok/s")
             for ctx, _title, sub, badge in presets:
+                self.assertIn("MTP", sub)
                 self.assertNotIn("~31.5 tok/s", badge)
                 self.assertNotIn("~31.5 tok/s", sub)
                 if ctx in (131072, 262144):
