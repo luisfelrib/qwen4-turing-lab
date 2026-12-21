@@ -307,11 +307,20 @@ class TestVramBudgetSlice1(unittest.TestCase):
         st_128, _, _, _ = run_safe.check_vram_fit(gpu_busy, 131072, kv_profile="auto")
         self.assertEqual(st_128, "ok")
 
-        # Tray preflight blocks 256K and suggests 128K
-        ok_tray, reason_pt = tray_app.check_tray_vram_preflight(gpu_busy, 262144, lang="pt")
+        # Tray preflight: without kv_offload (16 GB RAM host), 256K blocks at 5.5 GB free and suggests 128K
+        ok_tray, reason_pt = tray_app.check_tray_vram_preflight(gpu_busy, 262144, lang="pt", ram_total_gb=16.0)
         self.assertFalse(ok_tray)
         self.assertIn("256K", reason_pt)
         self.assertIn("128K", reason_pt)
+
+        # With >=24 GB RAM (--kv-offload-dir active), 256K requires only 2.70+1.28=3.98 GB -> fits even at 5.5 GB free!
+        ok_tray_off, _ = tray_app.check_tray_vram_preflight(gpu_busy, 262144, lang="pt", ram_total_gb=32.0)
+        self.assertTrue(ok_tray_off)
+
+        # Even with kv_offload, 500K needs 2.70+2.96=5.66 GB -> blocks at 5.5 GB free and suggests 384K/256K
+        ok_tray_500, reason_500 = tray_app.check_tray_vram_preflight(gpu_busy, 512000, lang="pt", ram_total_gb=32.0)
+        self.assertFalse(ok_tray_500)
+        self.assertIn("500K", reason_500)
 
         ok_tray_128, _ = tray_app.check_tray_vram_preflight(gpu_busy, 131072, lang="pt")
         self.assertTrue(ok_tray_128)
@@ -388,21 +397,28 @@ class TestSlice2ArchAndUi(unittest.TestCase):
     def test_tray_presets_12gb(self) -> None:
         gpu = _make_gpu(name="NVIDIA GeForce RTX 3060", vram_gb=12.0, vram_free_gb=11.2, pcie_gen=4)
         for lang in ("en", "pt"):
-            presets = tray_app.build_tray_ctx_presets(gpu, lang=lang)
-            self.assertEqual([p[0] for p in presets], [32768, 65536, 131072, 262144])
+            presets = tray_app.build_tray_ctx_presets(gpu, lang=lang, ram_total_gb=32.0)
+            self.assertEqual([p[0] for p in presets], [32768, 131072, 262144, 512000])
             by_ctx = {ctx: (title, sub, badge) for ctx, title, sub, badge in presets}
             self.assertEqual(by_ctx[32768][2], "~62-85 t/s")
-            self.assertEqual(by_ctx[65536][2], "~61-84 t/s")
-            self.assertEqual(by_ctx[131072][2], "~62-95 t/s")
-            self.assertEqual(by_ctx[262144][2], "~56-68 t/s")
+            self.assertEqual(by_ctx[131072][2], "~68-93 t/s")
+            self.assertEqual(by_ctx[262144][2], "~69-96 t/s")
+            self.assertEqual(by_ctx[512000][2], "~62-84 t/s")
+            self.assertIn("Q8 RAM", by_ctx[262144][1])
+            self.assertIn("Q8 RAM", by_ctx[512000][1])
             for ctx, _title, sub, badge in presets:
                 self.assertIn("MTP", sub)
                 self.assertNotIn("~31.5 tok/s", badge)
                 self.assertNotIn("~31.5 tok/s", sub)
-                if ctx in (131072, 262144):
+                if ctx in (131072, 262144, 512000):
                     self.assertNotIn("IQ4", sub)
                     self.assertNotIn("IQ4", badge)
                     self.assertIn("Q8", sub)
+
+        # On 16 GB RAM host (<24 GB), Ampere+ falls back cleanly to 32K/64K/128K/256K without 500K kv-offload
+        presets_16g = tray_app.build_tray_ctx_presets(gpu, lang="en", ram_total_gb=16.0)
+        self.assertEqual([p[0] for p in presets_16g], [32768, 65536, 131072, 262144])
+        self.assertNotIn("RAM", presets_16g[3][2])
 
     def test_tray_presets_6gb_and_unbenchmarked_gpu(self) -> None:
         gpu_1660 = _make_gpu(
@@ -793,33 +809,48 @@ class TestSlice2ArchAndUi(unittest.TestCase):
             self.assertFalse(run_safe.detect_gguf_mtp_head(cyber))
             self.assertFalse(run_safe.detect_gguf_mtp_head(missing))
 
-            # 12 GB Ampere mainline @ 128K (with Vision GPU 1.20 GiB) -> MTP auto-ON!
+            # 12 GB Ampere mainline @ 128K (with Vision GPU 1.20 GiB + draft_ubatch=32) -> MTP auto-ON!
             en1, vram1, mode1, err1 = run_safe.resolve_mtp_config(
                 gpu_12gb, 131072, "auto", 40, 21.5, "llama.cpp", 2048,
                 has_mtp_head=True, mtp_mode="auto", qwen4=True, base_extra_core_gb=run_safe.MMPROJ_VRAM_GB,
             )
             self.assertTrue(en1)
-            self.assertEqual(vram1, 1.40)
+            self.assertEqual(vram1, 1.00)
             self.assertEqual(mode1, "auto-on")
             self.assertIsNone(err1)
 
-            # 12 GB Ampere mainline @ 256K WITHOUT Vision -> MTP auto-ON!
+            # 12 GB Ampere mainline @ 256K WITHOUT Vision (VRAM KV, draft_ubatch=32) -> MTP auto-ON!
             en2, vram2, mode2, _ = run_safe.resolve_mtp_config(
                 gpu_12gb, 262144, "auto", 40, 21.5, "llama.cpp", 2048,
                 has_mtp_head=True, mtp_mode="auto", qwen4=True, base_extra_core_gb=0.0,
             )
             self.assertTrue(en2)
-            self.assertEqual(vram2, 1.95)
+            self.assertEqual(vram2, 1.30)
             self.assertEqual(mode2, "auto-on")
 
-            # 12 GB Ampere mainline @ 256K WITH Vision GPU -> auto-OFF cleanly to protect ClassLRU + monitor
+            # 12 GB Ampere mainline @ 256K WITH Vision GPU & NO kv_offload -> auto-OFF cleanly
             en3, vram3, mode3, _ = run_safe.resolve_mtp_config(
                 gpu_12gb, 262144, "auto", 40, 21.5, "llama.cpp", 2048,
                 has_mtp_head=True, mtp_mode="auto", qwen4=True, base_extra_core_gb=run_safe.MMPROJ_VRAM_GB,
+                kv_offload=False,
             )
             self.assertFalse(en3)
             self.assertEqual(vram3, 0.0)
             self.assertEqual(mode3, "off")
+
+            # 12 GB Ampere mainline @ 256K WITH Vision GPU & kv_offload=True -> BOTH Vision GPU + MTP stay auto-ON!
+            en3_off, vram3_off, mode3_off, _ = run_safe.resolve_mtp_config(
+                gpu_12gb, 262144, "auto", 40, 21.5, "llama.cpp", 2048,
+                has_mtp_head=True, mtp_mode="auto", qwen4=True, base_extra_core_gb=run_safe.MMPROJ_VRAM_GB,
+                kv_offload=True,
+            )
+            self.assertTrue(en3_off)
+            self.assertEqual(vram3_off, 0.96)
+            self.assertEqual(mode3_off, "auto-on")
+
+            # Legacy binary without --spec-draft-n-ubatch (draft_ubatch=0) preserves conservative 1.40 / 1.95 GiB estimates
+            self.assertEqual(run_safe.estimate_mtp_vram_gb(131072, draft_ubatch=0), 1.40)
+            self.assertEqual(run_safe.estimate_mtp_vram_gb(262144, draft_ubatch=0), 1.95)
 
             # Cyber merged (no nextn head) -> auto-OFF cleanly; explicit --mtp on returns clear error
             en4, _, _, err4 = run_safe.resolve_mtp_config(
@@ -878,6 +909,8 @@ class TestSlice2ArchAndUi(unittest.TestCase):
                 "0.00",
                 "--spec-draft-sampling",
                 "probabilistic",
+                "--spec-draft-n-ubatch",
+                "32",
                 "--spec-draft-type-k",
                 "q8_0",
                 "--spec-draft-type-v",
@@ -919,18 +952,23 @@ class TestSlice2ArchAndUi(unittest.TestCase):
             pcie_gen=3,
         )
 
-        # 12 GB @ 128K -> cyan ~1.2 GB pill (MTP stays ON); @ 256K -> amber warning pill (MTP OFF)
-        v128 = tray_app.build_tray_vision_strings(gpu_12gb, ctx_size=131072, lang="pt", available=True)
+        # 12 GB @ 128K & 256K (32 GB RAM -> kv-offload-dir active) -> cyan ~1.2 GB pill (MTP stays ON!)
+        v128 = tray_app.build_tray_vision_strings(gpu_12gb, ctx_size=131072, lang="pt", available=True, ram_total_gb=32.0)
         self.assertFalse(v128["pill_warn"])
         self.assertIn("1.2 GB", v128["pill"])
 
-        v256_pt = tray_app.build_tray_vision_strings(gpu_12gb, ctx_size=262144, lang="pt", available=True)
-        self.assertTrue(v256_pt["pill_warn"])
-        self.assertIn("sem MTP", v256_pt["pill"])
+        v256_32g = tray_app.build_tray_vision_strings(gpu_12gb, ctx_size=262144, lang="en", available=True, ram_total_gb=32.0)
+        self.assertFalse(v256_32g["pill_warn"])
+        self.assertIn("1.2 GB", v256_32g["pill"])
 
-        v256_en = tray_app.build_tray_vision_strings(gpu_12gb, ctx_size=262144, lang="en", available=True)
-        self.assertTrue(v256_en["pill_warn"])
-        self.assertIn("no MTP", v256_en["pill"])
+        # 12 GB @ 500K (or @ 256K on <24 GB RAM without kv-offload) -> amber warning pill
+        v500_pt = tray_app.build_tray_vision_strings(gpu_12gb, ctx_size=512000, lang="pt", available=True, ram_total_gb=32.0)
+        self.assertTrue(v500_pt["pill_warn"])
+        self.assertIn("500K", v500_pt["pill"])
+
+        v256_16g_en = tray_app.build_tray_vision_strings(gpu_12gb, ctx_size=262144, lang="en", available=True, ram_total_gb=16.0)
+        self.assertTrue(v256_16g_en["pill_warn"])
+        self.assertIn("256K", v256_16g_en["pill"])
 
         # 6 GB Turing -> CPU 0 GB pill (no amber warning)
         v6 = tray_app.build_tray_vision_strings(gpu_6gb, ctx_size=131072, lang="en", available=True)
@@ -981,6 +1019,106 @@ class TestSlice2ArchAndUi(unittest.TestCase):
             tray_app.sync_opencode_context(65536, 1708, config_path=cfg_v2, vision_enabled=None)
             d3 = json.loads(cfg_v2.read_text(encoding="utf-8"))
             self.assertEqual(d3["providers"]["qwen4-local"]["models"]["qwen4-35b-a3b"]["capabilities"]["input"], ["text", "image"])
+
+    def test_kv_offload_dir_policy_budget_and_flags(self) -> None:
+        gpu_12gb = _make_gpu(name="NVIDIA GeForce RTX 3060", vram_gb=12.0, vram_free_gb=11.4, compute_cap="8.6", pcie_gen=4)
+        gpu_metal = _make_gpu(name="Apple M3 Max", vram_gb=21.4, vram_free_gb=21.4, compute_cap="metal", backend="metal", unified_memory=True, pcie_gen=0)
+        mem_32 = _make_mem(total=31.2, avail=26.0)
+        mem_16 = _make_mem(total=15.6, avail=12.0)
+
+        # Auto OFF at 128K (pure VRAM KV gives fastest prefill + 4.4G ClassLRU)
+        en128, dir128, m128, w128, e128 = run_safe.resolve_kv_offload_config(
+            gpu_12gb, mem_32, 131072, "llama.cpp", {"--kv-offload-dir"}, "auto", qwen4=True
+        )
+        self.assertFalse(en128)
+        self.assertIsNone(dir128)
+        self.assertEqual((m128, w128, e128), ("off", None, None))
+
+        # Auto ON at 256K & 500K on mainline CUDA + >=24 GB RAM
+        for ctx in (262144, 393216, 512000):
+            en, d, m, w, e = run_safe.resolve_kv_offload_config(
+                gpu_12gb, mem_32, ctx, "llama.cpp", {"--kv-offload-dir"}, "auto", qwen4=True
+            )
+            self.assertTrue(en)
+            self.assertEqual(d, run_safe.KV_OFFLOAD_DEFAULT_DIR)
+            self.assertEqual((m, w, e), ("auto-on", None, None))
+
+        # Auto OFF on <24 GB RAM, Metal, ik_llama.cpp, or generic GGUF
+        for args in [
+            (gpu_12gb, mem_16, 262144, "llama.cpp", {"--kv-offload-dir"}, "auto", True),
+            (gpu_metal, mem_32, 262144, "llama.cpp", {"--kv-offload-dir"}, "auto", True),
+            (gpu_12gb, mem_32, 262144, "ik_llama.cpp", set(), "auto", True),
+            (gpu_12gb, mem_32, 262144, "llama.cpp", {"--kv-offload-dir"}, "auto", False),
+        ]:
+            en, _d, _m, _w, err = run_safe.resolve_kv_offload_config(*args[:6], qwen4=args[6])
+            self.assertFalse(en)
+            self.assertIsNone(err)
+
+        # Older llama.cpp binary without --kv-offload-dir falls back gracefully with rebuild tip
+        en_old, _d_old, _m_old, w_old, e_old = run_safe.resolve_kv_offload_config(
+            gpu_12gb, mem_32, 262144, "llama.cpp", {"-c", "-fa"}, "auto", qwen4=True
+        )
+        self.assertFalse(en_old)
+        self.assertIsNotNone(w_old)
+        self.assertIn("make rebuild", w_old or "")
+        self.assertIsNone(e_old)
+
+        # Explicit --kv-offload on on ik_llama.cpp returns blocking error
+        en_bad, _, _, _, e_bad = run_safe.resolve_kv_offload_config(
+            gpu_12gb, mem_32, 262144, "ik_llama.cpp", set(), "on", qwen4=True
+        )
+        self.assertFalse(en_bad)
+        self.assertIsNotNone(e_bad)
+
+        # Calibrated VRAM estimates for kv_offload=True match empirical RTX 3060 measurements
+        self.assertEqual(run_safe.estimate_kv_cache_gb(262144, 12.0, has_ictk=False, kv_offload=True), 1.28)
+        self.assertEqual(run_safe.estimate_kv_cache_gb(393216, 12.0, has_ictk=False, kv_offload=True), 2.16)
+        self.assertEqual(run_safe.estimate_kv_cache_gb(512000, 12.0, has_ictk=False, kv_offload=True), 2.96)
+
+        # 500K + kv_offload + MTP fits cleanly with ~2.9 GiB ClassLRU on RTX 3060 12 GB!
+        lru_500 = run_safe.compute_auto_moe_cache_mib(
+            gpu_12gb, 512000, 40, False, kv_profile="auto", engine_kind="llama.cpp",
+            ubatch_size=2048, extra_core_gb=1.21, kv_offload=True,
+        )
+        self.assertGreaterEqual(lru_500, 2816)
+
+        # build_command emits --kv-offload-dir + --spec-draft-n-ubatch 32 on mainline Qwen4, never on generic GGUF
+        qwen = Path("models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
+        cmd_500, _ = run_safe.build_command(
+            binary_display="third_party/llama.cpp/build/bin/llama-server",
+            supported_flags=set(),
+            engine_kind="llama.cpp",
+            model_path=qwen,
+            mode="server",
+            host="127.0.0.1",
+            port=8080,
+            gpu=gpu_12gb,
+            cpu=_make_cpu(),
+            ngl=99,
+            n_cpu_moe=40,
+            ctx_size=512000,
+            threads=6,
+            moe_cache_mib=lru_500,
+            kv_profile="auto",
+            extra_args=[],
+            qwen4=True,
+            ubatch_size=2048,
+            mtp_enabled=True,
+            kv_offload_dir=run_safe.KV_OFFLOAD_DEFAULT_DIR,
+        )
+        self.assertIn("--kv-offload-dir", cmd_500)
+        self.assertIn(str(run_safe.KV_OFFLOAD_DEFAULT_DIR), cmd_500)
+        self.assertIn("--spec-draft-n-ubatch", cmd_500)
+        self.assertIn("32", cmd_500)
+
+        # setup_wizard includes 384k & 500k on 12 GB + 32 GB RAM, but NOT on 6 GB
+        opts_12, _ = setup_wizard.build_ctx_options(11.2, True, backend="cuda", ram_total_gb=31.2, vram_total_gb=12.0)
+        keys_12 = [k for k, _ in opts_12]
+        self.assertIn("393216", keys_12)
+        self.assertIn("512000", keys_12)
+        opts_6, _ = setup_wizard.build_ctx_options(5.4, True, backend="cuda", ram_total_gb=31.2, vram_total_gb=6.0)
+        keys_6 = [k for k, _ in opts_6]
+        self.assertNotIn("512000", keys_6)
 
 
 if __name__ == "__main__":

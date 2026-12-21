@@ -454,10 +454,14 @@ def build_ctx_options(
 
     from doctor import GPUInfo  # noqa: E402
     from run_safe import (  # noqa: E402
+        KV_OFFLOAD_MIN_CTX,
+        KV_OFFLOAD_MIN_RAM_GB,
         QWEN4_TOTAL_LAYERS,
         compute_auto_moe_cache_mib,
         estimate_kv_cache_gb,
+        preferred_engine_for_gpu,
         resolve_kv_types,
+        resolve_ubatch_size,
     )
 
     eff_total = vram_total_gb if vram_total_gb > 0 else vram_free_gb
@@ -476,6 +480,16 @@ def build_ctx_options(
         unified_memory=False,
     )
 
+    pref_engine = preferred_engine_for_gpu(sim_gpu)
+    ubatch_size = resolve_ubatch_size(sim_gpu, pref_engine, qwen4=True)
+    eff_ram = ram_total_gb if ram_total_gb > 0 else (32.0 if eff_total > 8.5 else 16.0)
+    allow_kv_offload = (
+        pref_engine == "llama.cpp"
+        and os.name != "nt"
+        and eff_total > 8.5
+        and eff_ram >= KV_OFFLOAD_MIN_RAM_GB
+    )
+
     candidates = [
         (16384, "16k "),
         (32768, "32k "),
@@ -483,6 +497,11 @@ def build_ctx_options(
         (131072, "128k"),
         (262144, "256k"),
     ]
+    if allow_kv_offload:
+        candidates.extend([
+            (393216, "384k"),
+            (512000, "500k"),
+        ])
 
     opts: List[Tuple[str, str]] = []
     auto_rec_idx = 3 if vram_free_gb >= 4.7 else 0
@@ -490,11 +509,29 @@ def build_ctx_options(
     default_idx = auto_rec_idx
     for idx, (ctx_val, short_k) in enumerate(candidates):
         ctk, ctv, ictk, _ = resolve_kv_types(ctx_val, eff_total, kv_profile="auto", backend="cuda", qwen4=True)
-        kv_tag = _short_kv_tag(ctk, ctv, ictk)
-        kv_gb = estimate_kv_cache_gb(ctx_val, eff_total, kv_profile="auto", backend="cuda")
-        base_gb = 2.70 if ctx_val >= 131072 else 2.60
+        use_kv_off = allow_kv_offload and ctx_val >= KV_OFFLOAD_MIN_CTX
+        kv_tag = "Q8 RAM" if use_kv_off else _short_kv_tag(ctk, ctv, ictk)
+        kv_gb = estimate_kv_cache_gb(
+            ctx_val,
+            eff_total,
+            kv_profile="auto",
+            backend="cuda",
+            has_ictk=(pref_engine == "ik_llama.cpp"),
+            kv_offload=use_kv_off,
+        )
+        ub_extra = 0.65 if (pref_engine == "llama.cpp" and ubatch_size >= 2048) else 0.0
+        base_gb = (2.70 if ctx_val >= 131072 else 2.60) + ub_extra
         left = round(vram_free_gb - (base_gb + kv_gb), 2)
-        cache_mib = compute_auto_moe_cache_mib(sim_gpu, ctx_val, QWEN4_TOTAL_LAYERS, False, kv_profile="auto")
+        cache_mib = compute_auto_moe_cache_mib(
+            sim_gpu,
+            ctx_val,
+            QWEN4_TOTAL_LAYERS,
+            False,
+            kv_profile="auto",
+            engine_kind=pref_engine,
+            ubatch_size=ubatch_size,
+            kv_offload=use_kv_off,
+        )
 
         tag = f"{short_k} ({kv_tag:<6})"
         if left >= 1.5:

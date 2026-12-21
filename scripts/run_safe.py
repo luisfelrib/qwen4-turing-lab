@@ -244,6 +244,11 @@ MTP_MODE_CHOICES = ("auto", "on", "off")
 MTP_DEFAULT_N_MAX = 3
 MTP_DEFAULT_P_MIN = "0.00"
 MTP_DEFAULT_SAMPLING = "probabilistic"
+MTP_DEFAULT_DRAFT_UBATCH = 32
+KV_OFFLOAD_MODE_CHOICES = ("auto", "on", "off")
+KV_OFFLOAD_DEFAULT_DIR = Path("results/.kv_offload")
+KV_OFFLOAD_MIN_CTX = 262144  # >= 256K: libera ~2.2-2.5 GiB VRAM p/ ClassLRU e destrava 384K-500K
+KV_OFFLOAD_MIN_RAM_GB = 24.0
 
 
 def detect_gguf_mtp_head(model_path: Path, max_scan_bytes: int = 24 * 1024 * 1024) -> bool:
@@ -269,12 +274,84 @@ def detect_gguf_mtp_head(model_path: Path, max_scan_bytes: int = 24 * 1024 * 102
     return False
 
 
-def estimate_mtp_vram_gb(ctx_size: int) -> float:
+def resolve_kv_offload_config(
+    gpu: GPUInfo,
+    mem: MemoryInfo,
+    ctx_size: int,
+    engine_kind: str,
+    supported_flags: Set[str],
+    kv_offload_mode: str = "auto",
+    kv_offload_dir: str = "",
+    qwen4: bool = True,
+) -> Tuple[bool, Optional[Path], str, Optional[str], Optional[str]]:
     """
-    Estima VRAM extra do built-in draft-mtp (Qwen4 blk.40 + KV q8_0 + checkpoints recorrentes) no mainline llama.cpp.
-    Calibrado na RTX 3060 12 GB: ~1.40 GiB em 128K Q8_0 (4096 MiB LRU -> 10.75 GiB) e ~1.95 GiB em 256K Q8_0.
+    Resolve (enabled, offload_dir, effective_mode, warning_msg, error_msg) para --kv-offload-dir (PR #34174).
+    Move o K/V das 10 camadas QSA esparsas do Qwen4 para arquivo mapeado em RAM/page-cache, mantendo o indexer
+    e os 30 estados Gated DeltaNet na VRAM (~-2.2 a -2.5 GiB em 256K+, destravando 384K-500K em 12 GB).
     """
-    return round(0.85 + 0.55 * (max(1, ctx_size) / 131072.0), 2)
+    mode = (kv_offload_mode or "auto").strip().lower()
+    if mode == "off" or not qwen4:
+        return False, None, "off", None, None
+
+    dir_path = Path(kv_offload_dir.strip()) if kv_offload_dir.strip() else KV_OFFLOAD_DEFAULT_DIR
+    simulated = len(supported_flags) == 0
+    has_flag_support = simulated or ("--kv-offload-dir" in supported_flags)
+
+    if mode == "on":
+        if engine_kind != "llama.cpp":
+            return False, None, "off", None, "--kv-offload on requer mainline llama.cpp (PR #34174)."
+        if os.name == "nt":
+            return False, None, "off", None, "--kv-offload-dir e suportado apenas no Linux e macOS."
+        if not has_flag_support:
+            return (
+                False,
+                None,
+                "off",
+                None,
+                "Binario llama.cpp atual nao suporta --kv-offload-dir. Rode `make rebuild` para atualizar.",
+            )
+        return True, dir_path, "on", None, None
+
+    # Modo 'auto': ativa em mainline llama.cpp + CUDA + >=256K + >=24 GB RAM (nunca em Metal unificado)
+    if (
+        engine_kind == "llama.cpp"
+        and gpu.detected
+        and gpu.backend == "cuda"
+        and os.name != "nt"
+        and ctx_size >= KV_OFFLOAD_MIN_CTX
+        and mem.ram_total_gb >= KV_OFFLOAD_MIN_RAM_GB
+    ):
+        if has_flag_support:
+            return True, dir_path, "auto-on", None, None
+        return (
+            False,
+            None,
+            "off",
+            "Binario llama.cpp atual sem --kv-offload-dir (PR #34174): rode `make rebuild` para liberar ~2.5 GiB em 256K+ e destravar 384K-500K.",
+            None,
+        )
+    return False, None, "off", None, None
+
+
+def estimate_mtp_vram_gb(
+    ctx_size: int,
+    draft_ubatch: int = MTP_DEFAULT_DRAFT_UBATCH,
+    kv_offload: bool = False,
+) -> float:
+    """
+    Estima VRAM extra do built-in draft-mtp (Qwen4 blk.40 + KV q8_0 + compute draft) no mainline llama.cpp.
+    Calibrado na RTX 3060 12 GB:
+      - Com --spec-draft-n-ubatch 32: compute draft cai de 627-1603 MiB para 87-331 MiB:
+        * VRAM KV: ~1.00 GiB (128K) / ~1.30 GiB (256K)
+        * --kv-offload-dir (blk.40 KV tambem vai p/ mmap): ~0.96 GiB (256K) / ~1.09 GiB (384K) / ~1.21 GiB (500K)
+      - Sem --spec-draft-n-ubatch (binario legado): ~1.40 GiB (128K) / ~1.95 GiB (256K).
+    """
+    scale = max(1, ctx_size) / 131072.0
+    if 0 < draft_ubatch <= 64:
+        if kv_offload:
+            return round(0.70 + 0.13 * scale, 2)
+        return round(0.70 + 0.30 * scale, 2)
+    return round(0.85 + 0.55 * scale, 2)
 
 
 def resolve_mtp_config(
@@ -290,11 +367,14 @@ def resolve_mtp_config(
     qwen4: bool = True,
     cyber_mode: str = "off",
     base_extra_core_gb: float = 0.0,
+    kv_offload: bool = False,
+    draft_ubatch: int = MTP_DEFAULT_DRAFT_UBATCH,
 ) -> Tuple[bool, float, str, Optional[str]]:
     """
     Resolve (mtp_enabled, mtp_vram_gb, effective_mode, error_msg) para Adaptive MTP no mainline llama.cpp.
-    - 'auto': ativa draft-mtp (n_max=3, p_min=0.65, KV q8_0) apenas no mainline llama.cpp + CUDA > 8.5 GB
-      + Qwen4 com blk.40 nextn presente + folga confortavel (>= DISPLAY_HEADROOM + 1.50 GiB p/ ClassLRU).
+    - 'auto': ativa draft-mtp (n_max=3, probabilistic, p_min=0.00, --spec-draft-n-ubatch 32, KV q8_0)
+      apenas no mainline llama.cpp + CUDA > 8.5 GB + Qwen4 com blk.40 nextn presente + folga confortavel
+      (>= DISPLAY_HEADROOM + 1.50 GiB p/ ClassLRU).
     - 'on'  : forca Adaptive MTP (retorna error_msg se GGUF nao tiver blk.40 ou engine nao suportar).
     - 'off' : desativa MTP, devolvendo 100% da VRAM extra ao ClassLRU.
     """
@@ -302,7 +382,11 @@ def resolve_mtp_config(
     if mode == "off" or not qwen4:
         return False, 0.0, "off", None
 
-    mtp_vram = estimate_mtp_vram_gb(ctx_size) if (gpu.detected and gpu.backend == "cuda") else 0.0
+    mtp_vram = (
+        estimate_mtp_vram_gb(ctx_size, draft_ubatch=draft_ubatch, kv_offload=kv_offload)
+        if (gpu.detected and gpu.backend == "cuda")
+        else 0.0
+    )
 
     if mode == "on":
         if engine_kind != "llama.cpp":
@@ -330,7 +414,12 @@ def resolve_mtp_config(
     ubatch_extra_gb = 0.65 if ubatch_size >= 2048 else 0.0
     base_gb = (2.70 if ctx_size >= 131072 else 2.60) + ubatch_extra_gb + max(0.0, base_extra_core_gb)
     est_kv = estimate_kv_cache_gb(
-        ctx_size, gpu.vram_gb, kv_profile=kv_profile, backend=gpu.backend, has_ictk=False
+        ctx_size,
+        gpu.vram_gb,
+        kv_profile=kv_profile,
+        backend=gpu.backend,
+        has_ictk=False,
+        kv_offload=kv_offload,
     )
     static_moe_gb = estimate_static_moe_gb(n_cpu_moe, backbone_gb)
     spare_after_mtp = gpu.vram_free_gb - (base_gb + static_moe_gb + est_kv + mtp_vram)
@@ -385,6 +474,7 @@ def resolve_vision_config(
     vision_mode: str = "auto",
     qwen4: bool = True,
     base_extra_core_gb: float = 0.0,
+    kv_offload: bool = False,
 ) -> Tuple[Optional[Path], bool, float, str]:
     """
     Resolve (effective_mmproj_path, offload_to_gpu, mmproj_vram_gb, effective_mode).
@@ -412,7 +502,12 @@ def resolve_vision_config(
         if qwen4:
             base_gb = (2.70 if ctx_size >= 131072 else 2.60) + ubatch_extra_gb + max(0.0, base_extra_core_gb)
             est_kv = estimate_kv_cache_gb(
-                ctx_size, gpu.vram_gb, kv_profile=kv_profile, backend=gpu.backend, has_ictk=has_ictk
+                ctx_size,
+                gpu.vram_gb,
+                kv_profile=kv_profile,
+                backend=gpu.backend,
+                has_ictk=has_ictk,
+                kv_offload=kv_offload,
             )
             static_moe_gb = estimate_static_moe_gb(n_cpu_moe, backbone_gb)
             spare_after_mmproj = gpu.vram_free_gb - (base_gb + static_moe_gb + est_kv + MMPROJ_VRAM_GB)
@@ -504,11 +599,22 @@ def estimate_kv_cache_gb(
     kv_profile: str = "auto",
     backend: str = "cuda",
     has_ictk: bool = True,
+    kv_offload: bool = False,
 ) -> float:
-    """Estima footprint real (GiB) do KV + indexer QSA + estado fixo DeltaNet (medido no llama_kv_cache_init)."""
-    ctk, ctv, ictk, _ = resolve_kv_types(ctx_size, vram_gb, kv_profile=kv_profile, backend=backend, qwen4=True)
+    """Estima footprint real (GiB) na VRAM do KV + indexer QSA + estado fixo DeltaNet."""
     # 30 camadas Gated DeltaNet fixas: ~63 MiB (0.062 GiB)
     fixed_deltanet_gb = 0.062
+    scale = max(1, ctx_size) / 131072.0
+
+    if kv_offload:
+        # --kv-offload-dir (PR #34174): os 10 K/V QSA vao p/ arquivo mmap em RAM;
+        # permanecem na VRAM apenas o indexer QSA (0.332 GiB / 128K medido: 680 MiB @ 256K,
+        # 1020 MiB @ 384K, 1328 MiB @ 500K) + crescimento do compute buffer QSA acima de 128K (+0.55 GiB / 128K).
+        idx_gb = scale * 0.332
+        extra_compute_gb = max(0.0, scale - 1.0) * 0.55
+        return round(fixed_deltanet_gb + idx_gb + extra_compute_gb, 2)
+
+    ctk, ctv, ictk, _ = resolve_kv_types(ctx_size, vram_gb, kv_profile=kv_profile, backend=backend, qwen4=True)
 
     # Tamanho medido por 131072 tokens para cada tensor (K ou V) das 10 camadas QSA
     per_128k_half = {
@@ -524,7 +630,7 @@ def estimate_kv_cache_gb(
     per_128k_idx = 0.208 if (has_ictk and ictk == "q8_0") else 0.391
 
     per_128k_total = per_128k_half.get(ctk, 0.665) + per_128k_half.get(ctv, 0.665) + per_128k_idx
-    return round(fixed_deltanet_gb + (ctx_size / 131072.0) * per_128k_total, 2)
+    return round(fixed_deltanet_gb + scale * per_128k_total, 2)
 
 
 def estimate_static_moe_gb(n_cpu_moe: int, backbone_gb: float = 21.5) -> float:
@@ -579,6 +685,7 @@ def compute_auto_moe_cache_mib(
     engine_kind: str = "ik_llama.cpp",
     ubatch_size: int = 0,
     extra_core_gb: float = 0.0,
+    kv_offload: bool = False,
 ) -> int:
     """Calcula orcamento seguro para ClassLRU MoE Cache usando a VRAM livre que sobra apos modelo + camadas fixas + KV + monitor."""
     if not gpu.detected or n_cpu_moe <= 0 or gpu.backend != "cuda":
@@ -590,7 +697,12 @@ def compute_auto_moe_cache_mib(
     base_model_gb = (2.70 if ctx_size >= 131072 else 2.60) + ubatch_extra_gb + max(0.0, extra_core_gb)
     static_moe_gb = estimate_static_moe_gb(n_cpu_moe, backbone_gb)
     kv_gb = estimate_kv_cache_gb(
-        ctx_size, gpu.vram_gb, kv_profile=kv_profile, backend=gpu.backend, has_ictk=has_ictk
+        ctx_size,
+        gpu.vram_gb,
+        kv_profile=kv_profile,
+        backend=gpu.backend,
+        has_ictk=has_ictk,
+        kv_offload=kv_offload,
     )
     monitor_margin_gb = (DISPLAY_HEADROOM_GB + 0.45) if safe_vram else (DISPLAY_HEADROOM_GB + 0.15)
     spare_gb = gpu.vram_free_gb - (base_model_gb + static_moe_gb + kv_gb + monitor_margin_gb)
@@ -818,6 +930,7 @@ def check_vram_fit(
     has_ictk: bool = True,
     ubatch_size: int = 0,
     extra_core_gb: float = 0.0,
+    kv_offload: bool = False,
 ) -> Tuple[str, float, float, str]:
     """
     Verifica se o contexto + KV + camadas estaticas cabem na VRAM livre atual (com apps paralelos).
@@ -831,7 +944,12 @@ def check_vram_fit(
     ubatch_extra_gb = 0.65 if ((not has_ictk) and ubatch_size >= 2048) else 0.0
     base_model_gb = (2.70 if ctx_size >= 131072 else 2.60) + ubatch_extra_gb + max(0.0, extra_core_gb)
     est_kv = estimate_kv_cache_gb(
-        ctx_size, gpu.vram_gb, kv_profile=kv_profile, backend=gpu.backend, has_ictk=has_ictk
+        ctx_size,
+        gpu.vram_gb,
+        kv_profile=kv_profile,
+        backend=gpu.backend,
+        has_ictk=has_ictk,
+        kv_offload=kv_offload,
     )
     static_moe_gb = estimate_static_moe_gb(n_cpu_moe, backbone_gb)
     required_gb = round(base_model_gb + static_moe_gb + est_kv, 2)
@@ -875,6 +993,7 @@ def check_guardrails(
     engine_kind: str = "ik_llama.cpp",
     ubatch_size: int = 0,
     extra_core_gb: float = 0.0,
+    kv_offload: bool = False,
 ) -> Tuple[List[str], List[str]]:
     """Retorna (warnings, blocking_errors)."""
     warnings: List[str] = []
@@ -925,6 +1044,7 @@ def check_guardrails(
             has_ictk=(engine_kind == "ik_llama.cpp"),
             ubatch_size=ubatch_size,
             extra_core_gb=extra_core_gb,
+            kv_offload=kv_offload,
         )
         if fit_status == "block":
             if allow_unsafe:
@@ -989,6 +1109,8 @@ def build_command(
     mtp_n_max: int = MTP_DEFAULT_N_MAX,
     mtp_p_min: str = MTP_DEFAULT_P_MIN,
     mtp_sampling: str = MTP_DEFAULT_SAMPLING,
+    mtp_draft_ubatch: int = MTP_DEFAULT_DRAFT_UBATCH,
+    kv_offload_dir: Optional[Path] = None,
 ) -> Tuple[List[str], List[Tuple[str, str]]]:
     """Monta comando seguro + lista explicativa (flag, motivo)."""
     # Quando o binario ainda nao existe (dry-run), usa conjunto padrao do engine alvo
@@ -1050,8 +1172,10 @@ def build_command(
             "--spec-draft-n-max",
             "--spec-draft-p-min",
             "--spec-draft-sampling",
+            "--spec-draft-n-ubatch",
             "--spec-draft-type-k",
             "--spec-draft-type-v",
+            "--kv-offload-dir",
             "--lora",
             "--lora-scaled",
             "--lora-init-without-apply",
@@ -1178,15 +1302,25 @@ def build_command(
             cmd.extend(["-ctk", ctk, "-ctv", ctv])
             if qwen4:
                 has_ictk_flag = has_flag("-ictk")
+                kv_off_active = (
+                    kv_offload_dir is not None
+                    and engine_kind == "llama.cpp"
+                    and has_flag("--kv-offload-dir")
+                    and ("--kv-offload-dir" not in extra_args)
+                )
                 kv_est = estimate_kv_cache_gb(
                     ctx_size,
                     gpu.vram_gb,
                     kv_profile=kv_profile,
                     backend=gpu.backend,
                     has_ictk=has_ictk_flag,
+                    kv_offload=kv_off_active,
                 )
                 kv_label = kv_desc if has_ictk_flag else kv_desc.replace(" + ictk q8_0", "")
-                kv_note = f"Perfil KV ({kv_label}): encolhe o KV das 10 camadas QSA (~{kv_est:.2f} GB total c/ indexer), liberando ClassLRU ou 256k."
+                if kv_off_active:
+                    kv_note = f"Perfil KV ({kv_label}, QSA em RAM): mantem apenas indexer + compute na VRAM (~{kv_est:.2f} GB), liberando ClassLRU maximo."
+                else:
+                    kv_note = f"Perfil KV ({kv_label}): encolhe o KV das 10 camadas QSA (~{kv_est:.2f} GB total c/ indexer), liberando ClassLRU ou 256k."
             else:
                 kv_note = f"Perfil KV ({kv_desc}): reduz uso de VRAM/memoria no contexto longo."
             explanations.append((f"-ctk {ctk} -ctv {ctv}", kv_note))
@@ -1196,6 +1330,21 @@ def build_command(
                 (
                     f"-ictk {ictk}",
                     "Quantiza o indexer K-cache do Qwen4 (QSA) de f16 para 8-bit (-188 MiB em 128k, 100% recall em 66k tokens).",
+                )
+            )
+        already_kv_offload = "--kv-offload-dir" in extra_args
+        if (
+            qwen4
+            and (not already_kv_offload)
+            and kv_offload_dir is not None
+            and engine_kind == "llama.cpp"
+            and has_flag("--kv-offload-dir")
+        ):
+            cmd.extend(["--kv-offload-dir", str(kv_offload_dir)])
+            explanations.append(
+                (
+                    f"--kv-offload-dir {kv_offload_dir}",
+                    "TURBO SPARSE KV (mainline PR #34174): move o K/V das 10 camadas QSA p/ page-cache em RAM (-2.2 a -2.5 GiB VRAM em 256K+, destravando 384K-500K + ClassLRU maximo).",
                 )
             )
 
@@ -1251,12 +1400,15 @@ def build_command(
         )
         if mtp_sampling and has_flag("--spec-draft-sampling"):
             cmd.extend(["--spec-draft-sampling", str(mtp_sampling)])
+        if mtp_draft_ubatch > 0 and has_flag("--spec-draft-n-ubatch"):
+            cmd.extend(["--spec-draft-n-ubatch", str(mtp_draft_ubatch)])
         if has_flag("--spec-draft-type-k") and has_flag("--spec-draft-type-v"):
             cmd.extend(["--spec-draft-type-k", "q8_0", "--spec-draft-type-v", "q8_0"])
+        ub_sfx = f", u={mtp_draft_ubatch}" if (mtp_draft_ubatch > 0 and has_flag("--spec-draft-n-ubatch")) else ""
         explanations.append(
             (
-                f"--spec-type draft-mtp (n={mtp_n_max}, {mtp_sampling}, p>={mtp_p_min})",
-                "TURBO ADAPTIVE MTP (mainline): blk.40 embutido com rejection sampling (62-95 tok/s em 128K; 56-68 tok/s em 256K; LCP intacto).",
+                f"--spec-type draft-mtp (n={mtp_n_max}, {mtp_sampling}, p>={mtp_p_min}{ub_sfx})",
+                "TURBO ADAPTIVE MTP (mainline): blk.40 embutido + draft ubatch enxuto (68-96 tok/s em 128K-256K; 62-84 tok/s em 500K; LCP intacto).",
             )
         )
 
@@ -1382,6 +1534,19 @@ def main() -> int:
         default="auto",
         help="Adaptive MTP (Qwen4 blk.40 no mainline): auto (ativa em GPUs >8.5GB c/ folga), on ou off",
     )
+    parser.add_argument(
+        "--kv-offload",
+        dest="kv_offload_mode",
+        choices=list(KV_OFFLOAD_MODE_CHOICES),
+        default="auto",
+        help="Sparse KV offload p/ RAM (--kv-offload-dir, mainline PR #34174): auto (ativa em >=256K c/ >=24 GB RAM), on ou off",
+    )
+    parser.add_argument(
+        "--kv-offload-dir",
+        dest="kv_offload_dir",
+        default="",
+        help="Diretorio para arquivo mapeado do KV esparso (padrao: results/.kv_offload)",
+    )
     parser.add_argument("--extra-args", default="", help="Flags extras opcionais")
     parser.add_argument("--allow-unsafe", action="store_true", help="Permite continuar mesmo com combinacoes bloqueadas")
     parser.add_argument("--dry-run", action="store_true", help="Apenas exibe o plano, guardrails e comando sem executar")
@@ -1483,6 +1648,25 @@ def main() -> int:
     # GGUF Cybersec merged (arquivo unico) ocupa ~0.55 GiB a mais nos tensores core na GPU que o UD-IQ4_XS
     base_extra_core_gb = 0.55 if (using_merged_cyber or ("cyber" in model_path.name.lower() and qwen4)) else 0.0
 
+    # Sparse KV offload (--kv-offload-dir, mainline PR #34174): libera ~2.2-2.5 GiB VRAM em >=256K
+    kv_offload_enabled, kv_offload_dir_path, _eff_kv_offload_mode, kv_offload_warn, kv_offload_err = (
+        resolve_kv_offload_config(
+            gpu=gpu,
+            mem=mem,
+            ctx_size=ctx_size,
+            engine_kind=engine_kind,
+            supported_flags=supported_flags,
+            kv_offload_mode=args.kv_offload_mode,
+            kv_offload_dir=args.kv_offload_dir,
+            qwen4=qwen4,
+        )
+    )
+    eff_draft_ubatch = (
+        MTP_DEFAULT_DRAFT_UBATCH
+        if (len(supported_flags) == 0 or "--spec-draft-n-ubatch" in supported_flags)
+        else 0
+    )
+
     # Visao multimodal (--mmproj): detecta arquivo e escolhe GPU vs CPU (--no-mmproj-offload) com seguranca de VRAM
     detected_mmproj = find_mmproj_path(model_path, qwen4=qwen4, explicit_mmproj=args.mmproj)
     mmproj_missing_err: Optional[str] = None
@@ -1504,6 +1688,7 @@ def main() -> int:
         vision_mode=args.vision_mode,
         qwen4=qwen4,
         base_extra_core_gb=base_extra_core_gb,
+        kv_offload=kv_offload_enabled,
     )
     # Adaptive MTP (draft-mtp embutido blk.40 no mainline llama.cpp): auto-detecta tensores nextn e folga de VRAM
     has_mtp_head = detect_gguf_mtp_head(model_path) if qwen4 else False
@@ -1520,6 +1705,8 @@ def main() -> int:
         qwen4=qwen4,
         cyber_mode=resolved_cyber_mode,
         base_extra_core_gb=round(base_extra_core_gb + mmproj_vram_gb, 2),
+        kv_offload=kv_offload_enabled,
+        draft_ubatch=eff_draft_ubatch,
     )
     total_extra_core_gb = round(base_extra_core_gb + mmproj_vram_gb + mtp_vram_gb, 2)
 
@@ -1538,7 +1725,15 @@ def main() -> int:
         engine_kind=engine_kind,
         ubatch_size=ubatch_size,
         extra_core_gb=total_extra_core_gb,
+        kv_offload=kv_offload_enabled,
     )
+    if kv_offload_warn:
+        warnings.append(kv_offload_warn)
+    if kv_offload_err:
+        if args.dry_run:
+            warnings.append(kv_offload_err)
+        else:
+            errors.append(kv_offload_err)
     if mmproj_missing_err:
         if args.dry_run:
             warnings.append(mmproj_missing_err)
@@ -1608,6 +1803,7 @@ def main() -> int:
             engine_kind=engine_kind,
             ubatch_size=ubatch_size,
             extra_core_gb=total_extra_core_gb,
+            kv_offload=kv_offload_enabled,
         )
 
     binary_display = binary or (
@@ -1638,6 +1834,8 @@ def main() -> int:
         mmproj_path=eff_mmproj_path,
         mmproj_offload=mmproj_offload,
         mtp_enabled=mtp_enabled,
+        mtp_draft_ubatch=eff_draft_ubatch,
+        kv_offload_dir=kv_offload_dir_path if kv_offload_enabled else None,
     )
 
     print("=" * 76)
@@ -1723,6 +1921,9 @@ def main() -> int:
         print(f"\n[ERRO] Modelo nao encontrado: {model_path}")
         print("Baixe com: make download (ou veja opcoes em: make download-help)")
         return 1
+
+    if kv_offload_enabled and kv_offload_dir_path is not None:
+        kv_offload_dir_path.mkdir(parents=True, exist_ok=True)
 
     if args.open_browser and args.mode == "server":
         url = f"http://{args.host}:{effective_port}"

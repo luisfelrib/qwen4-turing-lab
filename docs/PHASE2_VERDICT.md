@@ -217,4 +217,39 @@ In Section 5.D, we rejected MTP on **`ik_llama.cpp`** at `256K` (`p_min=0.0`) be
 - **128K Q8_0 (`3968 MiB` LRU):** PT chat `t=0.8` **`61.5 tok/s`** (vs `54.5` no-MTP / `55.1` greedy `p=0.65`), Code `t=0.8` **`77.8 tok/s`** (vs `56.2` / `63.0`), Code `t=0.0` **`94.9 tok/s`** (vs `59.6` / `73.7`).
 - **256K Q8_0 (`1664 MiB` LRU):** PT chat `t=0.8` **`55.9 tok/s`** (vs `52.6` no-MTP / `47.2` greedy `p=0.65`), Code `t=0.8` **`64.1 tok/s`** (vs `54.1` / `55.8`), Code `t=0.0` **`67.5 tok/s`** (vs `58.4` / `60.1`).
 
-`scripts/run_safe.py` now includes `--mtp auto|on|off` (`MTP=auto|on|off` in `Makefile`), scanning the GGUF header in `< 15 ms` (`detect_gguf_mtp_head`) and auto-enabling `draft-mtp` (`n_max=3, --spec-draft-sampling probabilistic, p_min=0.00`, Q8_0 draft KV) **only** on mainline `llama.cpp` + CUDA `> 8.5 GB` + Qwen4 GGUFs containing `nextn.eh_proj.weight` + `>= 1.50 GiB` spare VRAM for ClassLRU after display headroom (auto-disabling cleanly on 6 GB Turing, `ik_llama.cpp`, `256K` + GPU Vision, Cyber merged GGUF, and generic GGUFs).
+`scripts/run_safe.py` now includes `--mtp auto|on|off` (`MTP=auto|on|off` in `Makefile`), scanning the GGUF header in `< 15 ms` (`detect_gguf_mtp_head`) and auto-enabling `draft-mtp` (`n_max=3, --spec-draft-sampling probabilistic, p_min=0.00, --spec-draft-n-ubatch 32`, Q8_0 draft KV) **only** on mainline `llama.cpp` + CUDA `> 8.5 GB` + Qwen4 GGUFs containing `nextn.eh_proj.weight` + `>= 1.50 GiB` spare VRAM for ClassLRU after display headroom (auto-disabling cleanly on 6 GB Turing, `ik_llama.cpp`, Cyber merged GGUF, and generic GGUFs).
+
+---
+
+## 8. `DFlash2` (`NO-GO`), `--spec-draft-n-ubatch 32` (`GO`), & Sparse KV Offload (`--kv-offload-dir`, `GO`) (Dec 2026)
+
+Inspired by JetBrains' Dec 2026 Strata optimizations (DFlash2 block drafting + host-RAM sparse KV offload) and upstream `ggml-org/llama.cpp` merging **PR `#35371`** (DFlash2 buffer cleanup) and **PR `#34174`** (`--kv-offload-dir` for sparse attention layers), we ran a full cgroup-protected A/B on the same **RTX 3060 12 GB + Ryzen 5 5600X + 32 GB DDR4** host (`llama.cpp 71cc0a4`, `UD-IQ4_XS`):
+
+### A. `--spec-draft-n-ubatch 32` Discovery (`-540 MiB` to `-2.0 GiB` Free VRAM!)
+
+Verbose `sched_reserve` logs revealed that draft contexts (`draft-mtp` and `draft-dflash2`) inherited `-ub 2048` from the main model, wasting massive idle CUDA compute buffers (`627 MiB` on 128K MTP, `1,167 MiB` on 256K MTP, `1,603 MiB` on 384K MTP, `2,028 MiB` on DFlash2). Passing `--spec-draft-n-ubatch 32` collapses draft compute to `31–87 MiB` and hands that VRAM straight to ClassLRU:
+
+- **128K MTP (`3,968 → 4,608 MiB` LRU):** average across 5 workloads jumped **`74.03 → 77.53 tok/s` (`+4.7%` free!)**, hitting `67.7 tok/s` PT chat `t=0.8`, `86.5 tok/s` code `t=0.0`, and `92.8 tok/s` JSON (`1,196 MiB` free VRAM).
+- **256K MTP (VRAM KV, `1,664 → 2,688 MiB` LRU):** jumped `62.08 → 66.46 tok/s` (`+7.1%`).
+
+### B. `draft-dflash2` vs. Built-in `draft-mtp` (`128K Q8_0`, all with `u=32`) — **`NO-GO`**
+
+| Config (`128K Q8_0`, `cs=0.92`, `u=32`) | ClassLRU | PT `t=0.8` | Code `t=0.8` | Code `t=0.0` | JSON `t=0.0` | Prose `t=0.0` | **Avg** | Accept | Peak VRAM (Free) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`draft-mtp` `n=3` prob (built-in — winner)** | **`4,608 MiB`** | **`67.66`** | **`78.39`** | **`86.45`** | **`92.76`** | **`62.38`** | **`77.53`** | **`61.3%`** | **`10,715` (`1,196`)** |
+| `draft-dflash2` `Q8_0` `n=3` prob (`412 MiB`) | `4,864 MiB` | `55.87` | `66.11` | `72.07` | `79.33` | `55.85` | `65.85` *(-15.1%)* | `39.7%` | `10,939` (`972`) |
+| `draft-dflash2` `Q8_0` `n=5` prob / greedy | `4,864 MiB` | `49.29 / 45.55` | `53.58 / 61.14` | `70.88 / 60.07` | `81.75 / 77.25` | `51.48 / 47.60` | `61.39 / 58.32` | `26.2% / 24.8%` | `10,933` (`977`) |
+| `draft-dflash2` `Q8_0` `n=7` `p=0.50` prob | `4,864 MiB` | `48.81` | `52.14` | `61.31` | `72.69` | `53.23` | `57.63` | `44.7%` | `10,964` (`946`) |
+| `draft-dflash2` `Q4_K_M` `n=7` `p=0.35` (`230 MiB`) | `5,120 MiB` | `47.21` | `48.84` | `57.57` | `74.16` | `46.13` | `54.78` | `27.5%` | `11,038` (`872`) |
+
+**Root cause of `NO-GO` on mainline `llama.cpp`:** (1) `draft-dflash2` triggers `borrow_prepare` warnings (`the MoE cache banks moved in the compute buffer between small ubatches`), thrashing borrowed ClassLRU banks; (2) RadixArk's DFlash2 checkpoint achieves lower acceptance (`39.7%` / `mean len 1.87–2.87`) than Qwen4's native `blk.40` MTP (`61.3%` / `mean len 2.42–3.70`); (3) larger blocks (`n=5/7`) multiply cold-expert misses over `32.6 GB/s` DDR4.
+
+### C. Sparse KV Offload (`--kv-offload-dir`, PR `#34174`) at `256K–500K` — **OVERWHELMING `GO`**
+
+Because 30/40 Qwen4 layers are fixed-state Gated DeltaNet and only 10 are sparse QSA layers, `--kv-offload-dir` maps those 10 K/V buffers into host RAM page-cache (unlinked sparse file) while keeping the QSA indexer and DeltaNet states in VRAM — freeing **`~2.54 GiB` at 256K**:
+
+- **`256K` (`4,864 MiB` LRU):** warm avg jumped **`62.08 → 75.71 tok/s` (`+22.0%`)**, 8-task coding suite hit **`95.67 tok/s`** (peaks **`101.2 tok/s`**, `1,409 MiB` free), and the `4K → 197K` real filled curve beat VRAM-KV at every point (**`70.8 / 64.0 / 62.1 / 56.4 / 56.6 tok/s`** prose, **`62.8 tok/s`** code @ 197K, **5/5 `Code=PASS`**, **5/5 `Recall=OK`**, **99.0% LCP reuse**, `1,265 MiB` free).
+- **`256K + Vision GPU + MTP` together (`3,840 MiB` LRU):** **`71.35 tok/s`** warm (`86.1 tok/s` code `t=0.0`), `1,218–1,413 MiB` free VRAM.
+- **`500K` (`512,000` ctx, `3,072 MiB` LRU):** **`72.64 tok/s`** warm, and at **`328,716` real filled tokens**: **`593.6 tok/s` prefill**, **`46.7 tok/s` prose / `49.8 tok/s` code**, **`Code=PASS`**, **`Recall=OK`**, **`99.4%` LCP cache reuse (`326,668` tok)**, **`10,661 MiB` VRAM (`1,249 MiB` free)**, **0 swap**.
+
+`scripts/run_safe.py` now enables `--spec-draft-n-ubatch 32` automatically with MTP and `--kv-offload-dir results/.kv_offload` (`--kv-offload auto|on|off`) automatically at `>= 256K` on mainline `llama.cpp` + CUDA hosts with `>= 24 GB` RAM (gracefully falling back with a `make rebuild` hint on older binaries).

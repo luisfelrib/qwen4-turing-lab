@@ -58,9 +58,17 @@ CTX_PRESETS: List[Tuple[int, str, str]] = [
     (262144, "ctx_256k", "~31.5 tok/s"),
 ]
 
+# Presets 2x2 para GPUs Ampere+ (>8.5 GB, mainline llama.cpp) com >=24 GB RAM (--kv-offload-dir em 256K-500K)
+CTX_PRESETS_AMP_500K: List[Tuple[int, str, str]] = [
+    (32768, "ctx_32k", "~62-85 t/s"),
+    (131072, "ctx_128k", "~68-93 t/s"),
+    (262144, "ctx_256k", "~69-96 t/s"),
+    (512000, "ctx_500k", "~62-84 t/s"),
+]
+
 # Velocidades medidas reais no laboratorio por GPU (Qwen4-35B-A3B UD-IQ4_XS, ClassLRU auto, cs=0.92).
-# RTX 3060 12 GB usa mainline llama.cpp + Adaptive MTP (n=3, probabilistic, p=0.00, Vision OFF):
-# faixa honesta (chat temp=0.8 -> coding temp=0.0) medida em PT/EN.
+# RTX 3060 12 GB usa mainline llama.cpp + Adaptive MTP (n=3, probabilistic, p=0.00, --spec-draft-n-ubatch 32)
+# + --kv-offload-dir em >=256K: faixa honesta medida (chat temp=0.8 -> coding temp=0.0) em PT/EN.
 # Apenas GPUs efetivamente benchmarkadas entram aqui; outras GPUs exibem o orcamento real de KV + ClassLRU.
 BENCHMARKED_GPU_SPEEDS: List[Tuple[str, float, float, Dict[int, str]]] = [
     (
@@ -70,8 +78,10 @@ BENCHMARKED_GPU_SPEEDS: List[Tuple[str, float, float, Dict[int, str]]] = [
         {
             32768: "~62-85 t/s",
             65536: "~61-84 t/s",
-            131072: "~62-95 t/s",
-            262144: "~56-68 t/s",
+            131072: "~68-93 t/s",
+            262144: "~69-96 t/s",
+            393216: "~68-89 t/s",
+            512000: "~62-84 t/s",
         },
     ),
     (
@@ -238,10 +248,12 @@ def build_tray_vision_strings(
     ctx_size: int = 131072,
     lang: str = "en",
     available: bool = True,
+    ram_total_gb: float = 32.0,
 ) -> Dict[str, Any]:
     """
     Gera strings do toggle Vision (Imagens/Screenshots) adaptadas a GPU e ao contexto ativo (pure-Python).
-    Default sempre OFF (--vision off: 0 MiB VRAM/RAM, libera ClassLRU maximo + Adaptive MTP ate 256K).
+    Default sempre OFF (--vision off: 0 MiB VRAM/RAM, libera ClassLRU maximo + Adaptive MTP ate 500K).
+    Com --kv-offload-dir (>=256K em >=24 GB RAM), Vision GPU + MTP funcionam juntos ate 256K (~64-86 t/s).
     """
     is_pt = str(lang).lower().startswith("pt")
     is_gpu_vision = (
@@ -250,7 +262,10 @@ def build_tray_vision_strings(
         and getattr(gpu, "backend", "") == "cuda"
         and float(getattr(gpu, "vram_gb", 0.0) or 0.0) > 8.5
     )
-    is_256k = int(ctx_size or 0) >= 262144
+    has_kv_offload_ram = float(ram_total_gb or 0.0) >= 24.0
+    ctx_int = int(ctx_size or 0)
+    tight_mtp_ctx = (ctx_int >= 512000) or (ctx_int >= 262144 and not has_kv_offload_ram)
+    ctx_label = f"{ctx_int // 1024}K" if ctx_int >= 1024 else str(ctx_int)
 
     if not available:
         if is_pt:
@@ -293,27 +308,27 @@ def build_tray_vision_strings(
             "notif_fail_title": "Failed to toggle Vision",
         }
 
-    if is_gpu_vision and is_256k:
+    if is_gpu_vision and tight_mtp_ctx:
         if is_pt:
             return {
                 "title": "Vision (Imagens)",
-                "pill": "⚠ sem MTP",
+                "pill": f"⚠ {ctx_label} apertado",
                 "pill_warn": True,
-                "sub_off": "Prints/imagens · OFF mantem MTP (~56-68 t/s)",
-                "sub_on": "⚠ GPU (~1.2 GB) · MTP desligado em 256K",
+                "sub_off": f"Prints/imagens · OFF mantem ClassLRU+MTP max ({ctx_label})",
+                "sub_on": f"⚠ GPU (~1.2 GB) · ClassLRU reduzido em {ctx_label}",
                 "tooltip": (
                     "Vision multimodal (mmproj-BF16.gguf) para ler imagens e screenshots.\n"
-                    "• OFF (padrao): 0 MiB VRAM/RAM, libera MTP (~56-68 tok/s em 256K) e OpenCode somente texto.\n"
-                    "• ON: carrega na GPU (~1.20 GiB VRAM, ~2s/print) e ativa imagens no OpenCode.\n"
-                    "⚠ Em 256K, ligar Vision na GPU desativa o Adaptive MTP para preservar folga do monitor."
+                    f"• OFF (padrao): 0 MiB VRAM/RAM, libera ClassLRU + MTP maximos em {ctx_label} e OpenCode somente texto.\n"
+                    f"• ON: carrega na GPU (~1.20 GiB VRAM, ~2s/print) e ativa imagens no OpenCode.\n"
+                    f"⚠ Em {ctx_label}, a margem de VRAM fica mais justa (prefira 128K/256K para Vision GPU + ClassLRU folgado)."
                 ),
-                "menu_off": "Vision (Imagens) · [OFF] (⚠ sem MTP em 256K)",
+                "menu_off": f"Vision (Imagens) · [OFF] (⚠ {ctx_label} apertado)",
                 "menu_on": "Vision (Imagens) · [ON] (GPU ~1.2 GB)",
                 "notif_on_title": "Vision LIGADO (GPU)",
-                "notif_on_hot": "Recarregado com Vision na GPU (~1.2 GB) e OpenCode com imagens. Em 256K o MTP fica OFF.",
-                "notif_on_armed": "Armado p/ proximo boot com Vision na GPU (em 256K o MTP fica OFF).",
+                "notif_on_hot": f"Recarregado com Vision na GPU (~1.2 GB) e OpenCode com imagens ({ctx_label}).",
+                "notif_on_armed": f"Armado p/ proximo boot com Vision na GPU ({ctx_label}).",
                 "notif_off_title": "Vision DESLIGADO",
-                "notif_off_hot": "Recarregado sem Vision (0 VRAM) — Adaptive MTP liberado em 256K.",
+                "notif_off_hot": f"Recarregado sem Vision (0 VRAM) — ClassLRU + MTP maximos em {ctx_label}.",
                 "notif_off_armed": "Desativado — proximo boot sem Vision (MTP + ClassLRU maximos).",
                 "notif_ext_title": "Servidor externo detectado",
                 "notif_ext_body": "Reinicie pelo Tray para alternar Vision (mmproj).",
@@ -321,23 +336,23 @@ def build_tray_vision_strings(
             }
         return {
             "title": "Vision (Images)",
-            "pill": "⚠ no MTP",
+            "pill": f"⚠ {ctx_label} tight",
             "pill_warn": True,
-            "sub_off": "Screenshots/images · OFF keeps MTP (~56-68 t/s)",
-            "sub_on": "⚠ GPU (~1.2 GB) · MTP disabled @ 256K",
+            "sub_off": f"Screenshots/images · OFF keeps max ClassLRU+MTP ({ctx_label})",
+            "sub_on": f"⚠ GPU (~1.2 GB) · tighter ClassLRU @ {ctx_label}",
             "tooltip": (
                 "Multimodal Vision (mmproj-BF16.gguf) for screenshots and images.\n"
-                "• OFF (default): 0 MiB VRAM/RAM, keeps Adaptive MTP (~56-68 tok/s @ 256K) and text-only OpenCode.\n"
+                f"• OFF (default): 0 MiB VRAM/RAM, keeps max ClassLRU + MTP @ {ctx_label} and text-only OpenCode.\n"
                 "• ON: loads on GPU (~1.20 GiB VRAM, ~2s/shot) and enables image input in OpenCode.\n"
-                "⚠ At 256K, GPU Vision auto-disables Adaptive MTP to keep display headroom safe."
+                f"⚠ At {ctx_label}, VRAM headroom is tighter (use 128K/256K for GPU Vision + roomy ClassLRU)."
             ),
-            "menu_off": "Vision (Images) · [OFF] (⚠ no MTP @ 256K)",
+            "menu_off": f"Vision (Images) · [OFF] (⚠ {ctx_label} tight)",
             "menu_on": "Vision (Images) · [ON] (GPU ~1.2 GB)",
             "notif_on_title": "Vision ON (GPU)",
-            "notif_on_hot": "Reloaded with GPU Vision (~1.2 GB) and OpenCode image input. MTP is OFF at 256K.",
-            "notif_on_armed": "Armed for next start with GPU Vision (MTP is OFF at 256K).",
+            "notif_on_hot": f"Reloaded with GPU Vision (~1.2 GB) and OpenCode image input ({ctx_label}).",
+            "notif_on_armed": f"Armed for next start with GPU Vision ({ctx_label}).",
             "notif_off_title": "Vision OFF",
-            "notif_off_hot": "Reloaded without Vision (0 VRAM) — Adaptive MTP unlocked at 256K.",
+            "notif_off_hot": f"Reloaded without Vision (0 VRAM) — max ClassLRU + MTP @ {ctx_label}.",
             "notif_off_armed": "Disabled — next start runs without Vision (max ClassLRU + MTP).",
             "notif_ext_title": "External server detected",
             "notif_ext_body": "Restart from the Tray to toggle Vision (mmproj).",
@@ -354,8 +369,8 @@ def build_tray_vision_strings(
                 "sub_on": "📷 Ativo na GPU (~2s/print · MTP ON)",
                 "tooltip": (
                     "Vision multimodal (mmproj-BF16.gguf) para ler imagens e screenshots.\n"
-                    "• OFF (padrao): 0 MiB VRAM/RAM, ClassLRU maximo + MTP (~62-95 tok/s em 128K).\n"
-                    "• ON: carrega na GPU (~1.20 GiB VRAM, ~2s/print HD, MTP segue ativo ~72 tok/s) e ativa imagens no OpenCode."
+                    "• OFF (padrao): 0 MiB VRAM/RAM, ClassLRU maximo + MTP (~68-96 tok/s em 128K-256K).\n"
+                    "• ON: carrega na GPU (~1.20 GiB VRAM, ~2s/print HD, MTP segue ativo ~64-86 tok/s ate 256K) e ativa imagens no OpenCode."
                 ),
                 "menu_off": "Vision (Imagens) · [OFF] (📷 ~1.2 GB)",
                 "menu_on": "Vision (Imagens) · [ON] (📷 GPU)",
@@ -377,8 +392,8 @@ def build_tray_vision_strings(
             "sub_on": "📷 GPU active (~2s/shot · MTP ON)",
             "tooltip": (
                 "Multimodal Vision (mmproj-BF16.gguf) for screenshots and images.\n"
-                "• OFF (default): 0 MiB VRAM/RAM, max ClassLRU + MTP (~62-95 tok/s @ 128K).\n"
-                "• ON: loads on GPU (~1.20 GiB VRAM, ~2s HD shot, MTP stays ON ~72 tok/s) and enables image input in OpenCode."
+                "• OFF (default): 0 MiB VRAM/RAM, max ClassLRU + MTP (~68-96 tok/s @ 128K-256K).\n"
+                "• ON: loads on GPU (~1.20 GiB VRAM, ~2s HD shot, MTP stays ON ~64-86 tok/s through 256K) and enables image input in OpenCode."
             ),
             "menu_off": "Vision (Images) · [OFF] (📷 ~1.2 GB)",
             "menu_on": "Vision (Images) · [ON] (📷 GPU)",
@@ -455,7 +470,11 @@ def classify_gpu_temp(temp_c: Optional[int]) -> str:
 
 
 def check_tray_vram_preflight(
-    gpu: Any, ctx_val: int, lang: str = "en", vision_on: bool = False
+    gpu: Any,
+    ctx_val: int,
+    lang: str = "en",
+    vision_on: bool = False,
+    ram_total_gb: float = 32.0,
 ) -> Tuple[bool, str]:
     """
     Pre-flight de seguranca no Glass Panel: verifica se o contexto escolhido cabe na VRAM livre
@@ -467,6 +486,8 @@ def check_tray_vram_preflight(
     if str(SCRIPT_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPT_DIR))
     from run_safe import (  # noqa: E402
+        KV_OFFLOAD_MIN_CTX,
+        KV_OFFLOAD_MIN_RAM_GB,
         MMPROJ_VRAM_GB,
         QWEN4_TOTAL_LAYERS,
         VRAM_BLOCK_MARGIN_GB,
@@ -479,6 +500,12 @@ def check_tray_vram_preflight(
     has_ictk = pref_engine == "ik_llama.cpp"
     ubatch_size = resolve_ubatch_size(gpu, pref_engine, qwen4=True)
     extra_gb = MMPROJ_VRAM_GB if (vision_on and float(getattr(gpu, "vram_gb", 0.0) or 0.0) > 8.5) else 0.0
+    use_kv_offload = (
+        pref_engine == "llama.cpp"
+        and os.name != "nt"
+        and ctx_val >= KV_OFFLOAD_MIN_CTX
+        and float(ram_total_gb or 0.0) >= KV_OFFLOAD_MIN_RAM_GB
+    )
     status, req_gb, _spare_gb, _msg = check_vram_fit(
         gpu,
         ctx_val,
@@ -488,6 +515,7 @@ def check_tray_vram_preflight(
         has_ictk=has_ictk,
         ubatch_size=ubatch_size,
         extra_core_gb=extra_gb,
+        kv_offload=use_kv_offload,
     )
     if status != "block":
         return True, ""
@@ -496,9 +524,15 @@ def check_tray_vram_preflight(
     ctx_k = f"{ctx_val // 1024}K" if ctx_val >= 1024 else str(ctx_val)
     # Descobre qual maior preset cabe na VRAM livre atual para sugerir ao usuario
     suggested = ""
-    for cand in (262144, 131072, 65536, 32768):
+    for cand in (512000, 393216, 262144, 131072, 65536, 32768):
         if cand >= ctx_val:
             continue
+        c_offload = (
+            pref_engine == "llama.cpp"
+            and os.name != "nt"
+            and cand >= KV_OFFLOAD_MIN_CTX
+            and float(ram_total_gb or 0.0) >= KV_OFFLOAD_MIN_RAM_GB
+        )
         c_status, _, _, _ = check_vram_fit(
             gpu,
             cand,
@@ -507,6 +541,7 @@ def check_tray_vram_preflight(
             qwen4=True,
             has_ictk=has_ictk,
             ubatch_size=ubatch_size,
+            kv_offload=c_offload,
         )
         if c_status != "block":
             suggested = f"{cand // 1024}K"
@@ -528,7 +563,11 @@ def check_tray_vram_preflight(
     )
 
 
-def build_tray_ctx_presets(gpu: Any, lang: str = "en") -> List[Tuple[int, str, str, str]]:
+def build_tray_ctx_presets(
+    gpu: Any,
+    lang: str = "en",
+    ram_total_gb: float = 32.0,
+) -> List[Tuple[int, str, str, str]]:
     """Retorna [(ctx_val, title, subtitle, badge)] dinamicos para a GPU detectada (pure-Python, testavel sem GTK)."""
     tr = STRINGS.get("pt" if str(lang).lower().startswith("pt") else "en", STRINGS["en"])
     if gpu is None or not getattr(gpu, "detected", False) or getattr(gpu, "backend", "") != "cuda":
@@ -537,6 +576,9 @@ def build_tray_ctx_presets(gpu: Any, lang: str = "en") -> List[Tuple[int, str, s
     if str(SCRIPT_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPT_DIR))
     from run_safe import (  # noqa: E402
+        KV_OFFLOAD_MIN_CTX,
+        KV_OFFLOAD_MIN_RAM_GB,
+        MTP_DEFAULT_DRAFT_UBATCH,
         QWEN4_TOTAL_LAYERS,
         compute_auto_moe_cache_mib,
         preferred_engine_for_gpu,
@@ -558,10 +600,24 @@ def build_tray_ctx_presets(gpu: Any, lang: str = "en") -> List[Tuple[int, str, s
 
     pref_engine = preferred_engine_for_gpu(sim_gpu)
     ubatch_size = resolve_ubatch_size(sim_gpu, pref_engine, qwen4=True)
+    eff_ram = float(ram_total_gb or 0.0)
+    use_500k_grid = (
+        pref_engine == "llama.cpp"
+        and os.name != "nt"
+        and float(sim_gpu.vram_gb) > 8.5
+        and eff_ram >= KV_OFFLOAD_MIN_RAM_GB
+    )
+    active_list = CTX_PRESETS_AMP_500K if use_500k_grid else CTX_PRESETS
 
-    for ctx_val, key_prefix, _legacy_speed in CTX_PRESETS:
+    for ctx_val, key_prefix, _legacy_speed in active_list:
         title = tr[f"{key_prefix}_title"]
         ctk, _ctv, _ictk, _ = resolve_kv_types(ctx_val, gpu.vram_gb, kv_profile="auto", backend="cuda", qwen4=True)
+        use_kv_offload = (
+            pref_engine == "llama.cpp"
+            and os.name != "nt"
+            and ctx_val >= KV_OFFLOAD_MIN_CTX
+            and eff_ram >= KV_OFFLOAD_MIN_RAM_GB
+        )
         mtp_on, mtp_gb, _mtp_mode, _mtp_err = resolve_mtp_config(
             sim_gpu,
             ctx_val,
@@ -573,6 +629,8 @@ def build_tray_ctx_presets(gpu: Any, lang: str = "en") -> List[Tuple[int, str, s
             has_mtp_head=(pref_engine == "llama.cpp"),
             mtp_mode="auto",
             qwen4=True,
+            kv_offload=use_kv_offload,
+            draft_ubatch=MTP_DEFAULT_DRAFT_UBATCH,
         )
         cache_mib = compute_auto_moe_cache_mib(
             sim_gpu,
@@ -583,26 +641,28 @@ def build_tray_ctx_presets(gpu: Any, lang: str = "en") -> List[Tuple[int, str, s
             engine_kind=pref_engine,
             ubatch_size=ubatch_size,
             extra_core_gb=mtp_gb,
+            kv_offload=use_kv_offload,
         )
 
         kv_short = "F16" if ctk is None else ("Q8" if ctk == "q8_0" else ("IQ4" if ctk == "iq4_nl" else ctk.upper()))
+        kv_tag = f"{kv_short} RAM" if use_kv_offload else kv_short
         lru_gb = cache_mib / 1024.0
         mtp_sfx = " + MTP" if mtp_on else ""
 
         if bench_speeds and ctx_val in bench_speeds:
             badge = bench_speeds[ctx_val]
             if cache_mib > 0:
-                sub = f"{kv_short} · {lru_gb:.1f}G{mtp_sfx}" if mtp_on else f"{kv_short} · {lru_gb:.1f}G LRU"
+                sub = f"{kv_tag} · {lru_gb:.1f}G{mtp_sfx}" if mtp_on else f"{kv_tag} · {lru_gb:.1f}G LRU"
             else:
-                sub = f"{kv_short} inteiro VRAM" if is_pt else f"Full {kv_short} in VRAM"
+                sub = f"{kv_tag} inteiro VRAM" if is_pt else f"Full {kv_tag} in VRAM"
         elif cache_mib > 0:
             sub = (
-                f"KV {kv_short} + LRU{mtp_sfx}" if is_pt else f"{kv_short} KV + LRU{mtp_sfx}"
-            ) if mtp_on else (f"KV {kv_short} + ClassLRU" if is_pt else f"{kv_short} KV + ClassLRU")
-            badge = f"{kv_short} · {lru_gb:.1f}G LRU"
+                f"KV {kv_tag} + LRU{mtp_sfx}" if is_pt else f"{kv_tag} KV + LRU{mtp_sfx}"
+            ) if mtp_on else (f"KV {kv_tag} + ClassLRU" if is_pt else f"{kv_tag} KV + ClassLRU")
+            badge = f"{kv_tag} · {lru_gb:.1f}G LRU"
         else:
-            sub = f"{kv_short} inteiro VRAM" if is_pt else f"Full {kv_short} in VRAM"
-            badge = f"{kv_short} VRAM"
+            sub = f"{kv_tag} inteiro VRAM" if is_pt else f"Full {kv_tag} in VRAM"
+            badge = f"{kv_tag} VRAM"
         presets.append((ctx_val, title, sub, badge))
     return presets
 
@@ -619,6 +679,8 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "ctx_128k_sub": "IQ4 KV + ClassLRU",
         "ctx_256k_title": "256K Ultra-Long",
         "ctx_256k_sub": "Full IQ4 in VRAM",
+        "ctx_500k_title": "500K Max",
+        "ctx_500k_sub": "Q8 RAM + MTP",
         "btn_web": "Web UI",
         "btn_copy": "Copy API",
         "btn_log": "Log",
@@ -699,6 +761,8 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "ctx_128k_sub": "IQ4 + ClassLRU",
         "ctx_256k_title": "256K Ultra-Longo",
         "ctx_256k_sub": "IQ4 inteiro VRAM",
+        "ctx_500k_title": "500K Max",
+        "ctx_500k_sub": "Q8 RAM + MTP",
         "btn_web": "Web UI",
         "btn_copy": "Copiar API",
         "btn_log": "Log",
@@ -1203,6 +1267,7 @@ def run_tray(
         detected_gpu_info = _detect_gpu()
     except Exception:
         detected_gpu_info = None
+    host_ram_total_gb = float(get_ram_usage_gb()[2] or 0.0)
     has_cyber_merged = CYBER_MERGED_PATH.exists()
     tr = {
         **STRINGS[active_lang],
@@ -1738,7 +1803,7 @@ def run_tray(
             grid.set_margin_end(2)
             self.mode_cards: Dict[int, GlowGlassCard] = {}
             _gpu_info = detected_gpu_info
-            dynamic_presets = build_tray_ctx_presets(_gpu_info, lang=active_lang)
+            dynamic_presets = build_tray_ctx_presets(_gpu_info, lang=active_lang, ram_total_gb=host_ram_total_gb)
             gpu_short_name = ""
             if _gpu_info is not None and getattr(_gpu_info, "detected", False):
                 gpu_short_name = (
@@ -1825,7 +1890,11 @@ def run_tray(
 
             # ── Vision (Imagens / Screenshots — padrao OFF p/ ClassLRU + MTP maximos) ──
             vtr_init = build_tray_vision_strings(
-                detected_gpu_info, self.ctrl.ctx, active_lang, available=self.ctrl.vision_available
+                detected_gpu_info,
+                self.ctrl.ctx,
+                active_lang,
+                available=self.ctrl.vision_available,
+                ram_total_gb=host_ram_total_gb,
             )
             vision_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
             vision_row.set_margin_top(9)
@@ -2095,7 +2164,13 @@ def run_tray(
                 self.lbl_cyber_warn.set_tooltip_text(tr["cyber_tooltip"])
 
             # Atualiza card do Vision (switch, pill dinamica 128K vs 256K e tooltip)
-            vtr = build_tray_vision_strings(detected_gpu_info, ctx, active_lang, available=vision_available)
+            vtr = build_tray_vision_strings(
+                detected_gpu_info,
+                ctx,
+                active_lang,
+                available=vision_available,
+                ram_total_gb=host_ram_total_gb,
+            )
             self._syncing_vision = True
             try:
                 eff_vision = bool(vision_on and vision_available)
@@ -2235,7 +2310,11 @@ def run_tray(
             self.menu.append(self.item_cyber)
 
             vtr_menu = build_tray_vision_strings(
-                detected_gpu_info, self.ctx, active_lang, available=self.vision_available
+                detected_gpu_info,
+                self.ctx,
+                active_lang,
+                available=self.vision_available,
+                ram_total_gb=host_ram_total_gb,
             )
             self.item_vision = Gtk.CheckMenuItem(label=vtr_menu["menu_off"])
             self.item_vision.set_active(False)
@@ -2406,7 +2485,11 @@ def run_tray(
                 self._syncing_cyber_menu = False
 
             vtr_cur = build_tray_vision_strings(
-                detected_gpu_info, self.ctx, active_lang, available=self.vision_available
+                detected_gpu_info,
+                self.ctx,
+                active_lang,
+                available=self.vision_available,
+                ram_total_gb=host_ram_total_gb,
             )
             self._syncing_vision_menu = True
             try:
@@ -2537,7 +2620,11 @@ def run_tray(
                 from doctor import detect_gpu as _detect_gpu_live  # noqa: E402
 
                 ok_vram, block_msg = check_tray_vram_preflight(
-                    _detect_gpu_live(), self.ctx, active_lang, vision_on=eff_vision
+                    _detect_gpu_live(),
+                    self.ctx,
+                    active_lang,
+                    vision_on=eff_vision,
+                    ram_total_gb=host_ram_total_gb,
                 )
                 if not ok_vram:
                     self._last_block_reason = block_msg
@@ -2663,7 +2750,11 @@ def run_tray(
                     from doctor import detect_gpu as _detect_gpu_live  # noqa: E402
 
                     ok_vram, reason = check_tray_vram_preflight(
-                        _detect_gpu_live(), ctx_val, active_lang, vision_on=eff_vision
+                        _detect_gpu_live(),
+                        ctx_val,
+                        active_lang,
+                        vision_on=eff_vision,
+                        ram_total_gb=host_ram_total_gb,
                     )
                     if not ok_vram:
                         vram_warn = reason
@@ -2818,7 +2909,11 @@ def run_tray(
                 return
             self.vision_available = has_vision_mmproj()
             vtr = build_tray_vision_strings(
-                detected_gpu_info, self.ctx, active_lang, available=self.vision_available
+                detected_gpu_info,
+                self.ctx,
+                active_lang,
+                available=self.vision_available,
+                ram_total_gb=host_ram_total_gb,
             )
             if not self.vision_available:
                 self.vision_mode = False

@@ -5,6 +5,7 @@ REPO ?=
 FILE ?=
 CTX ?= 0
 KV_PROFILE ?=
+KV_OFFLOAD ?= auto
 CYBER ?= off
 VISION ?= auto
 MTP ?= auto
@@ -31,7 +32,7 @@ NAME ?=
 YES ?= 0
 PROFILE_FILE := results/.hardware_profile.json
 
-.PHONY: help setup install rebuild install-hooks config download download-mmproj download-cyber-lora download-cyber-merged doctor doctor-json estimate dry server server-big tray tray-install tray-uninstall cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all quality-cyber quality-code context-curve roofline compare privacy-check clean list-models clean-models
+.PHONY: help setup install rebuild install-hooks config download download-mmproj download-cyber-lora download-cyber-merged doctor doctor-json estimate dry server server-big server-500k tray tray-install tray-uninstall cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all quality-cyber quality-code context-curve roofline compare privacy-check clean list-models clean-models
 
 help:
 	@echo ""
@@ -51,7 +52,8 @@ help:
 	@echo "  make web               Sobe o servidor seguro e abre a interface Web no navegador"
 	@echo "  make full              Sobe o servidor + abre Web no navegador + Chat TUI no terminal"
 	@echo "  make server            Sobe apenas a API local OpenAI-compatible (127.0.0.1:8080, ideal p/ OpenCode)"
-	@echo "  make server-big        Sobe a API local em 256k na VRAM (IQ4_NL + -ictk q8_0, p/ agentes de codigo)"
+	@echo "  make server-big        Sobe a API local em 256k (auto --kv-offload-dir em Ampere+ ou IQ4_NL em 6 GB)"
+	@echo "  make server-500k       Sobe a API local em 500k (512000 ctx, --kv-offload-dir + MTP em Ampere+ 12 GB+)"
 	@echo "  make tray              Abre o icone ON/OFF na barra superior (Ubuntu/GNOME, perto do Wi-Fi)"
 	@echo "  make tray-install      Instala o icone no autostart do login + menu de aplicativos"
 	@echo ""
@@ -106,7 +108,7 @@ estimate:
 	@$(PYTHON) scripts/doctor.py --mode estimate
 
 dry:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --cyber-mode "$(CYBER)" --vision "$(VISION)" --mtp "$(MTP)" --engine "$(ENGINE)" --dry-run
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --kv-offload "$(KV_OFFLOAD)" --cyber-mode "$(CYBER)" --vision "$(VISION)" --mtp "$(MTP)" --engine "$(ENGINE)" --dry-run
 
 download-mmproj:
 	@mkdir -p models/mmproj
@@ -159,10 +161,13 @@ download:
 	fi
 
 server:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --cyber-mode "$(CYBER)" --vision "$(VISION)" --mtp "$(MTP)" --engine "$(ENGINE)"
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --kv-offload "$(KV_OFFLOAD)" --cyber-mode "$(CYBER)" --vision "$(VISION)" --mtp "$(MTP)" --engine "$(ENGINE)"
 
 server-big:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx 262144 --kv-profile auto --cyber-mode "$(CYBER)" --vision "$(VISION)" --mtp "$(MTP)" --engine "$(ENGINE)"
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx 262144 --kv-profile auto --kv-offload "$(KV_OFFLOAD)" --cyber-mode "$(CYBER)" --vision "$(VISION)" --mtp "$(MTP)" --engine "$(ENGINE)"
+
+server-500k:
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx 512000 --kv-profile auto --kv-offload "$(KV_OFFLOAD)" --cyber-mode "$(CYBER)" --vision "$(VISION)" --mtp "$(MTP)" --engine "$(ENGINE)"
 
 tray:
 	@setsid -f $(PYTHON) scripts/tray_app.py --show </dev/null >/dev/null 2>&1
@@ -214,7 +219,7 @@ full:
 		--open-browser
 
 web:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --vision "$(VISION)" --mtp "$(MTP)" --open-browser
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --kv-offload "$(KV_OFFLOAD)" --vision "$(VISION)" --mtp "$(MTP)" --open-browser
 
 bench: bench-baseline
 
