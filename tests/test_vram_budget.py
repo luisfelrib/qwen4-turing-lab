@@ -894,6 +894,81 @@ class TestSlice2ArchAndUi(unittest.TestCase):
             )
             self.assertNotIn("--spec-type", cmd_off)
 
+    def test_tray_vision_toggle_strings_and_opencode_sync(self) -> None:
+        gpu_12gb = _make_gpu(name="NVIDIA GeForce RTX 3060", vram_gb=12.0, vram_free_gb=11.4, compute_cap="8.6", pcie_gen=4)
+        gpu_6gb = _make_gpu(
+            name="NVIDIA GeForce GTX 1660 SUPER",
+            vram_gb=6.0,
+            vram_free_gb=5.4,
+            compute_cap="7.5",
+            has_tensor_cores=False,
+            est_bandwidth_gbs=336.0,
+            pcie_gen=3,
+        )
+
+        # 12 GB @ 128K -> cyan ~1.2 GB pill (MTP stays ON); @ 256K -> amber warning pill (MTP OFF)
+        v128 = tray_app.build_tray_vision_strings(gpu_12gb, ctx_size=131072, lang="pt", available=True)
+        self.assertFalse(v128["pill_warn"])
+        self.assertIn("1.2 GB", v128["pill"])
+
+        v256_pt = tray_app.build_tray_vision_strings(gpu_12gb, ctx_size=262144, lang="pt", available=True)
+        self.assertTrue(v256_pt["pill_warn"])
+        self.assertIn("sem MTP", v256_pt["pill"])
+
+        v256_en = tray_app.build_tray_vision_strings(gpu_12gb, ctx_size=262144, lang="en", available=True)
+        self.assertTrue(v256_en["pill_warn"])
+        self.assertIn("no MTP", v256_en["pill"])
+
+        # 6 GB Turing -> CPU 0 GB pill (no amber warning)
+        v6 = tray_app.build_tray_vision_strings(gpu_6gb, ctx_size=131072, lang="en", available=True)
+        self.assertFalse(v6["pill_warn"])
+        self.assertIn("CPU 0 GB", v6["pill"])
+
+        # Missing mmproj -> download hint
+        v_miss = tray_app.build_tray_vision_strings(gpu_12gb, ctx_size=131072, lang="en", available=False)
+        self.assertIn("download-mmproj", v_miss["sub_off"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mm_dir = Path(tmp) / "mmproj"
+            self.assertFalse(tray_app.has_vision_mmproj(mm_dir))
+            mm_dir.mkdir()
+            (mm_dir / "mmproj-BF16.gguf").write_bytes(b"GGUF")
+            self.assertTrue(tray_app.has_vision_mmproj(mm_dir))
+
+            # OpenCode v2 sync toggles capabilities.input cleanly between ["text"] and ["text", "image"]
+            cfg_v2 = Path(tmp) / "opencode_v2.json"
+            cfg_v2.write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "qwen4-local": {
+                                "settings": {"baseURL": "http://127.0.0.1:1708/v1"},
+                                "models": {
+                                    "qwen4-35b-a3b": {
+                                        "limit": {"context": 131072, "output": 32768},
+                                        "capabilities": {"tools": True, "input": ["text", "image"]},
+                                    }
+                                },
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tray_app.sync_opencode_context(262144, 1708, config_path=cfg_v2, vision_enabled=False)
+            d1 = json.loads(cfg_v2.read_text(encoding="utf-8"))
+            self.assertEqual(d1["providers"]["qwen4-local"]["models"]["qwen4-35b-a3b"]["limit"]["context"], 262144)
+            self.assertEqual(d1["providers"]["qwen4-local"]["models"]["qwen4-35b-a3b"]["capabilities"]["input"], ["text"])
+
+            tray_app.sync_opencode_context(131072, 1708, config_path=cfg_v2, vision_enabled=True)
+            d2 = json.loads(cfg_v2.read_text(encoding="utf-8"))
+            self.assertEqual(d2["providers"]["qwen4-local"]["models"]["qwen4-35b-a3b"]["capabilities"]["input"], ["text", "image"])
+
+            # vision_enabled=None preserves existing capabilities.input untouched
+            tray_app.sync_opencode_context(65536, 1708, config_path=cfg_v2, vision_enabled=None)
+            d3 = json.loads(cfg_v2.read_text(encoding="utf-8"))
+            self.assertEqual(d3["providers"]["qwen4-local"]["models"]["qwen4-35b-a3b"]["capabilities"]["input"], ["text", "image"])
+
 
 if __name__ == "__main__":
     unittest.main()

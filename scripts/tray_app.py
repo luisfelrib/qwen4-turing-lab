@@ -41,6 +41,7 @@ PROFILE_PATH = REPO_ROOT / "results" / ".hardware_profile.json"
 LOG_PATH = REPO_ROOT / "results" / "_tray_server.log"
 CYBER_LORA_PATH = REPO_ROOT / "models" / "lora" / "Qwen4-35B-A3B-Cyber-LoRA.gguf"
 CYBER_MERGED_PATH = REPO_ROOT / "models" / "Qwen4-35B-A3B-Cyber-GGUF" / "Qwen4-35B-A3B-Cyber-IQ4_XS.gguf"
+VISION_MMPROJ_DIR = REPO_ROOT / "models" / "mmproj"
 LOCK_PATH = Path(f"/tmp/qwen4-turing-lab-tray-{os.getuid()}.lock")
 PID_PATH = Path(f"/tmp/qwen4-turing-lab-tray-{os.getuid()}.pid")
 ICON_DIR = Path(f"/tmp/qwen4-turing-lab-tray-icons-{os.getuid()}")
@@ -220,6 +221,226 @@ def build_tray_cyber_strings(gpu: Any, lang: str = "en", merged_available: bool 
     }
 
 
+def has_vision_mmproj(mmproj_dir: Path = VISION_MMPROJ_DIR) -> bool:
+    """Retorna True se houver um arquivo mmproj GGUF baixado em models/mmproj/."""
+    if not mmproj_dir.is_dir():
+        return False
+    return any(
+        p.is_file() and p.suffix.lower() == ".gguf" and "mmproj" in p.name.lower()
+        for p in mmproj_dir.iterdir()
+    )
+
+
+def build_tray_vision_strings(
+    gpu: Any,
+    ctx_size: int = 131072,
+    lang: str = "en",
+    available: bool = True,
+) -> Dict[str, Any]:
+    """
+    Gera strings do toggle Vision (Imagens/Screenshots) adaptadas a GPU e ao contexto ativo (pure-Python).
+    Default sempre OFF (--vision off: 0 MiB VRAM/RAM, libera ClassLRU maximo + Adaptive MTP ate 256K).
+    """
+    is_pt = str(lang).lower().startswith("pt")
+    is_gpu_vision = (
+        gpu is not None
+        and getattr(gpu, "detected", False)
+        and getattr(gpu, "backend", "") == "cuda"
+        and float(getattr(gpu, "vram_gb", 0.0) or 0.0) > 8.5
+    )
+    is_256k = int(ctx_size or 0) >= 262144
+
+    if not available:
+        if is_pt:
+            return {
+                "title": "Vision (Imagens)",
+                "pill": "—",
+                "pill_warn": False,
+                "sub_off": "mmproj nao baixado · make download-mmproj",
+                "sub_on": "mmproj nao baixado · make download-mmproj",
+                "tooltip": "Projetor de visao (861 MiB) nao baixado.\nRode no terminal: make download-mmproj",
+                "menu_off": "Vision (Imagens) · [nao baixado]",
+                "menu_on": "Vision (Imagens) · [nao baixado]",
+                "notif_on_title": "Vision indisponivel",
+                "notif_on_hot": "Rode `make download-mmproj` para baixar o mmproj-BF16.gguf.",
+                "notif_on_armed": "Rode `make download-mmproj` para baixar o mmproj-BF16.gguf.",
+                "notif_off_title": "Vision DESLIGADO",
+                "notif_off_hot": "Vision desativado.",
+                "notif_off_armed": "Vision desativado.",
+                "notif_ext_title": "Servidor externo detectado",
+                "notif_ext_body": "Reinicie pelo Tray para alternar Vision (mmproj).",
+                "notif_fail_title": "Falha ao alternar Vision",
+            }
+        return {
+            "title": "Vision (Images)",
+            "pill": "—",
+            "pill_warn": False,
+            "sub_off": "mmproj not downloaded · make download-mmproj",
+            "sub_on": "mmproj not downloaded · make download-mmproj",
+            "tooltip": "Vision projector (861 MiB) not downloaded.\nRun: make download-mmproj",
+            "menu_off": "Vision (Images) · [not downloaded]",
+            "menu_on": "Vision (Images) · [not downloaded]",
+            "notif_on_title": "Vision unavailable",
+            "notif_on_hot": "Run `make download-mmproj` to download mmproj-BF16.gguf.",
+            "notif_on_armed": "Run `make download-mmproj` to download mmproj-BF16.gguf.",
+            "notif_off_title": "Vision OFF",
+            "notif_off_hot": "Vision disabled.",
+            "notif_off_armed": "Vision disabled.",
+            "notif_ext_title": "External server detected",
+            "notif_ext_body": "Restart from the Tray to toggle Vision (mmproj).",
+            "notif_fail_title": "Failed to toggle Vision",
+        }
+
+    if is_gpu_vision and is_256k:
+        if is_pt:
+            return {
+                "title": "Vision (Imagens)",
+                "pill": "⚠ sem MTP",
+                "pill_warn": True,
+                "sub_off": "Prints/imagens · OFF mantem MTP (~71 tok/s)",
+                "sub_on": "⚠ GPU (~1.2 GB) · MTP desligado em 256K",
+                "tooltip": (
+                    "Vision multimodal (mmproj-BF16.gguf) para ler imagens e screenshots.\n"
+                    "• OFF (padrao): 0 MiB VRAM/RAM, libera MTP (~71 tok/s em 256K) e OpenCode somente texto.\n"
+                    "• ON: carrega na GPU (~1.20 GiB VRAM, ~2s/print) e ativa imagens no OpenCode.\n"
+                    "⚠ Em 256K, ligar Vision na GPU desativa o Adaptive MTP para preservar folga do monitor."
+                ),
+                "menu_off": "Vision (Imagens) · [OFF] (⚠ sem MTP em 256K)",
+                "menu_on": "Vision (Imagens) · [ON] (GPU ~1.2 GB)",
+                "notif_on_title": "Vision LIGADO (GPU)",
+                "notif_on_hot": "Recarregado com Vision na GPU (~1.2 GB) e OpenCode com imagens. Em 256K o MTP fica OFF.",
+                "notif_on_armed": "Armado p/ proximo boot com Vision na GPU (em 256K o MTP fica OFF).",
+                "notif_off_title": "Vision DESLIGADO",
+                "notif_off_hot": "Recarregado sem Vision (0 VRAM) — Adaptive MTP liberado em 256K.",
+                "notif_off_armed": "Desativado — proximo boot sem Vision (MTP + ClassLRU maximos).",
+                "notif_ext_title": "Servidor externo detectado",
+                "notif_ext_body": "Reinicie pelo Tray para alternar Vision (mmproj).",
+                "notif_fail_title": "Falha ao alternar Vision",
+            }
+        return {
+            "title": "Vision (Images)",
+            "pill": "⚠ no MTP",
+            "pill_warn": True,
+            "sub_off": "Screenshots/images · OFF keeps MTP (~71 tok/s)",
+            "sub_on": "⚠ GPU (~1.2 GB) · MTP disabled @ 256K",
+            "tooltip": (
+                "Multimodal Vision (mmproj-BF16.gguf) for screenshots and images.\n"
+                "• OFF (default): 0 MiB VRAM/RAM, keeps Adaptive MTP (~71 tok/s @ 256K) and text-only OpenCode.\n"
+                "• ON: loads on GPU (~1.20 GiB VRAM, ~2s/shot) and enables image input in OpenCode.\n"
+                "⚠ At 256K, GPU Vision auto-disables Adaptive MTP to keep display headroom safe."
+            ),
+            "menu_off": "Vision (Images) · [OFF] (⚠ no MTP @ 256K)",
+            "menu_on": "Vision (Images) · [ON] (GPU ~1.2 GB)",
+            "notif_on_title": "Vision ON (GPU)",
+            "notif_on_hot": "Reloaded with GPU Vision (~1.2 GB) and OpenCode image input. MTP is OFF at 256K.",
+            "notif_on_armed": "Armed for next start with GPU Vision (MTP is OFF at 256K).",
+            "notif_off_title": "Vision OFF",
+            "notif_off_hot": "Reloaded without Vision (0 VRAM) — Adaptive MTP unlocked at 256K.",
+            "notif_off_armed": "Disabled — next start runs without Vision (max ClassLRU + MTP).",
+            "notif_ext_title": "External server detected",
+            "notif_ext_body": "Restart from the Tray to toggle Vision (mmproj).",
+            "notif_fail_title": "Failed to toggle Vision",
+        }
+
+    if is_gpu_vision:
+        if is_pt:
+            return {
+                "title": "Vision (Imagens)",
+                "pill": "📷 ~1.2 GB",
+                "pill_warn": False,
+                "sub_off": "Prints/imagens · OFF = ClassLRU + MTP max",
+                "sub_on": "📷 Ativo na GPU (~2s/print · MTP ON)",
+                "tooltip": (
+                    "Vision multimodal (mmproj-BF16.gguf) para ler imagens e screenshots.\n"
+                    "• OFF (padrao): 0 MiB VRAM/RAM, ClassLRU maximo + MTP (~91 tok/s em 128K).\n"
+                    "• ON: carrega na GPU (~1.20 GiB VRAM, ~2s/print HD, MTP segue ativo ~72 tok/s) e ativa imagens no OpenCode."
+                ),
+                "menu_off": "Vision (Imagens) · [OFF] (📷 ~1.2 GB)",
+                "menu_on": "Vision (Imagens) · [ON] (📷 GPU)",
+                "notif_on_title": "Vision LIGADO (GPU)",
+                "notif_on_hot": "Recarregado com Vision na GPU (~1.2 GB) e OpenCode com imagens.",
+                "notif_on_armed": "Armado p/ proximo boot com Vision na GPU (~1.2 GB).",
+                "notif_off_title": "Vision DESLIGADO",
+                "notif_off_hot": "Recarregado sem Vision (0 VRAM) — ClassLRU + MTP maximos.",
+                "notif_off_armed": "Desativado — proximo boot sem Vision (ClassLRU + MTP maximos).",
+                "notif_ext_title": "Servidor externo detectado",
+                "notif_ext_body": "Reinicie pelo Tray para alternar Vision (mmproj).",
+                "notif_fail_title": "Falha ao alternar Vision",
+            }
+        return {
+            "title": "Vision (Images)",
+            "pill": "📷 ~1.2 GB",
+            "pill_warn": False,
+            "sub_off": "Screenshots/images · OFF = max ClassLRU + MTP",
+            "sub_on": "📷 GPU active (~2s/shot · MTP ON)",
+            "tooltip": (
+                "Multimodal Vision (mmproj-BF16.gguf) for screenshots and images.\n"
+                "• OFF (default): 0 MiB VRAM/RAM, max ClassLRU + MTP (~91 tok/s @ 128K).\n"
+                "• ON: loads on GPU (~1.20 GiB VRAM, ~2s HD shot, MTP stays ON ~72 tok/s) and enables image input in OpenCode."
+            ),
+            "menu_off": "Vision (Images) · [OFF] (📷 ~1.2 GB)",
+            "menu_on": "Vision (Images) · [ON] (📷 GPU)",
+            "notif_on_title": "Vision ON (GPU)",
+            "notif_on_hot": "Reloaded with GPU Vision (~1.2 GB) and OpenCode image input.",
+            "notif_on_armed": "Armed for next start with GPU Vision (~1.2 GB).",
+            "notif_off_title": "Vision OFF",
+            "notif_off_hot": "Reloaded without Vision (0 VRAM) — max ClassLRU + MTP.",
+            "notif_off_armed": "Disabled — next start runs without Vision (max ClassLRU + MTP).",
+            "notif_ext_title": "External server detected",
+            "notif_ext_body": "Restart from the Tray to toggle Vision (mmproj).",
+            "notif_fail_title": "Failed to toggle Vision",
+        }
+
+    # <= 8.5 GB GPU (e.g. 6 GB Turing) or CPU/other -> --vision auto selects CPU offload (0 MiB VRAM)
+    if is_pt:
+        return {
+            "title": "Vision (Imagens)",
+            "pill": "📷 CPU 0 GB",
+            "pill_warn": False,
+            "sub_off": "Prints/imagens · OFF (0 RAM / 0 VRAM)",
+            "sub_on": "📷 Ativo na CPU (0 MiB VRAM)",
+            "tooltip": (
+                "Vision multimodal (mmproj-BF16.gguf) na CPU (--no-mmproj-offload, 0 MiB VRAM).\n"
+                "• OFF (padrao): 0 RAM / 0 VRAM e OpenCode somente texto.\n"
+                "• ON: ativa leitura de imagens no OpenCode sem consumir VRAM da GPU."
+            ),
+            "menu_off": "Vision (Imagens) · [OFF] (📷 CPU 0 GB)",
+            "menu_on": "Vision (Imagens) · [ON] (📷 CPU)",
+            "notif_on_title": "Vision LIGADO (CPU)",
+            "notif_on_hot": "Recarregado com Vision na CPU (0 MiB VRAM) e OpenCode com imagens.",
+            "notif_on_armed": "Armado p/ proximo boot com Vision na CPU (0 MiB VRAM).",
+            "notif_off_title": "Vision DESLIGADO",
+            "notif_off_hot": "Recarregado sem Vision (0 RAM / 0 VRAM).",
+            "notif_off_armed": "Desativado — proximo boot sem Vision.",
+            "notif_ext_title": "Servidor externo detectado",
+            "notif_ext_body": "Reinicie pelo Tray para alternar Vision (mmproj).",
+            "notif_fail_title": "Falha ao alternar Vision",
+        }
+    return {
+        "title": "Vision (Images)",
+        "pill": "📷 CPU 0 GB",
+        "pill_warn": False,
+        "sub_off": "Screenshots/images · OFF (0 RAM / 0 VRAM)",
+        "sub_on": "📷 CPU active (0 MiB VRAM)",
+        "tooltip": (
+            "Multimodal Vision (mmproj-BF16.gguf) on CPU (--no-mmproj-offload, 0 MiB VRAM).\n"
+            "• OFF (default): 0 RAM / 0 VRAM and text-only OpenCode.\n"
+            "• ON: enables image input in OpenCode with zero GPU VRAM cost."
+        ),
+        "menu_off": "Vision (Images) · [OFF] (📷 CPU 0 GB)",
+        "menu_on": "Vision (Images) · [ON] (📷 CPU)",
+        "notif_on_title": "Vision ON (CPU)",
+        "notif_on_hot": "Reloaded with CPU Vision (0 MiB VRAM) and OpenCode image input.",
+        "notif_on_armed": "Armed for next start with CPU Vision (0 MiB VRAM).",
+        "notif_off_title": "Vision OFF",
+        "notif_off_hot": "Reloaded without Vision (0 RAM / 0 VRAM).",
+        "notif_off_armed": "Disabled — next start runs without Vision.",
+        "notif_ext_title": "External server detected",
+        "notif_ext_body": "Restart from the Tray to toggle Vision (mmproj).",
+        "notif_fail_title": "Failed to toggle Vision",
+    }
+
+
 def classify_gpu_temp(temp_c: Optional[int]) -> str:
     """Classifica temperatura da GPU em 'cool' (<65C), 'warm' (65-77C), 'hot' (>=78C) ou 'unknown'."""
     if temp_c is None:
@@ -231,7 +452,9 @@ def classify_gpu_temp(temp_c: Optional[int]) -> str:
     return "cool"
 
 
-def check_tray_vram_preflight(gpu: Any, ctx_val: int, lang: str = "en") -> Tuple[bool, str]:
+def check_tray_vram_preflight(
+    gpu: Any, ctx_val: int, lang: str = "en", vision_on: bool = False
+) -> Tuple[bool, str]:
     """
     Pre-flight de seguranca no Glass Panel: verifica se o contexto escolhido cabe na VRAM livre
     atual (considerando apps/jogos paralelos) usando a mesma regra de run_safe.check_vram_fit.
@@ -242,6 +465,7 @@ def check_tray_vram_preflight(gpu: Any, ctx_val: int, lang: str = "en") -> Tuple
     if str(SCRIPT_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPT_DIR))
     from run_safe import (  # noqa: E402
+        MMPROJ_VRAM_GB,
         QWEN4_TOTAL_LAYERS,
         VRAM_BLOCK_MARGIN_GB,
         check_vram_fit,
@@ -252,6 +476,7 @@ def check_tray_vram_preflight(gpu: Any, ctx_val: int, lang: str = "en") -> Tuple
     pref_engine = preferred_engine_for_gpu(gpu)
     has_ictk = pref_engine == "ik_llama.cpp"
     ubatch_size = resolve_ubatch_size(gpu, pref_engine, qwen4=True)
+    extra_gb = MMPROJ_VRAM_GB if (vision_on and float(getattr(gpu, "vram_gb", 0.0) or 0.0) > 8.5) else 0.0
     status, req_gb, _spare_gb, _msg = check_vram_fit(
         gpu,
         ctx_val,
@@ -260,6 +485,7 @@ def check_tray_vram_preflight(gpu: Any, ctx_val: int, lang: str = "en") -> Tuple
         qwen4=True,
         has_ictk=has_ictk,
         ubatch_size=ubatch_size,
+        extra_core_gb=extra_gb,
     )
     if status != "block":
         return True, ""
@@ -537,14 +763,20 @@ def save_profile_fields(updates: Dict[str, Any]) -> Dict[str, Any]:
     return prof
 
 
-def sync_opencode_context(ctx_size: int, port: int, config_path: Path = OPENCODE_CONFIG) -> None:
-    """Se ~/.config/opencode/opencode.json apontar para nossa porta local, mantem limit.context sincronizado (v2 providers e v1 provider)."""
+def sync_opencode_context(
+    ctx_size: int,
+    port: int,
+    config_path: Path = OPENCODE_CONFIG,
+    vision_enabled: Optional[bool] = None,
+) -> None:
+    """Se ~/.config/opencode/opencode.json apontar para nossa porta local, mantem limit.context e capabilities.input sincronizados (v2 providers e v1 provider)."""
     if not config_path.exists():
         return
     try:
         data = json.loads(config_path.read_text(encoding="utf-8"))
         changed = False
         target_url = f"http://127.0.0.1:{port}/v1"
+        desired_input = (["text", "image"] if vision_enabled else ["text"]) if vision_enabled is not None else None
         for root_key, cfg_key in (("providers", "settings"), ("provider", "options")):
             providers = data.get(root_key)
             if not isinstance(providers, dict):
@@ -562,6 +794,15 @@ def sync_opencode_context(ctx_size: int, port: int, config_path: Path = OPENCODE
                                 if isinstance(lim, dict) and lim.get("context") != ctx_size:
                                     lim["context"] = ctx_size
                                     changed = True
+                                if desired_input is not None:
+                                    caps = m.get("capabilities")
+                                    if isinstance(caps, dict):
+                                        if caps.get("input") != desired_input:
+                                            caps["input"] = list(desired_input)
+                                            changed = True
+                                    elif root_key == "providers":
+                                        m["capabilities"] = {"input": list(desired_input)}
+                                        changed = True
         if changed:
             config_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     except Exception:
@@ -1034,6 +1275,9 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
     .card-sub.cyber-active {
         color: #fcd34d;
     }
+    .card-sub.vision-active {
+        color: #67e8f9;
+    }
     .cyber-warn-badge {
         color: #fbbf24;
         background-color: rgba(245, 158, 11, 0.14);
@@ -1082,6 +1326,37 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
         box-shadow: 0 0 14px rgba(245, 158, 11, 0.50), 0 0 22px rgba(168, 85, 247, 0.26);
     }
     switch.cyber-switch slider {
+        min-width: 18px;
+        min-height: 18px;
+        margin: 2px;
+        border-radius: 999px;
+        background-color: #f8fafc;
+        background-image: none;
+        border: none;
+        box-shadow: 0 1px 4px rgba(0, 0, 0, 0.40);
+        transition: all 200ms ease;
+    }
+    switch.vision-switch {
+        min-width: 46px;
+        min-height: 24px;
+        border-radius: 999px;
+        background-color: rgba(255, 255, 255, 0.10);
+        background-image: none;
+        border: 1px solid rgba(255, 255, 255, 0.20);
+        color: transparent;
+        font-size: 1px;
+        transition: all 220ms ease;
+    }
+    switch.vision-switch:hover {
+        border: 1px solid rgba(56, 189, 248, 0.80);
+        box-shadow: 0 0 12px rgba(34, 211, 238, 0.38);
+    }
+    switch.vision-switch:checked {
+        background-image: linear-gradient(135deg, #06b6d4, #3b82f6 55%, #8b5cf6);
+        border: 1px solid rgba(103, 232, 249, 0.85);
+        box-shadow: 0 0 14px rgba(34, 211, 238, 0.50), 0 0 22px rgba(139, 92, 246, 0.26);
+    }
+    switch.vision-switch slider {
         min-width: 18px;
         min-height: 18px;
         margin: 2px;
@@ -1342,6 +1617,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             self.ctrl = controller
             self._syncing_switch = False
             self._syncing_cyber = False
+            self._syncing_vision = False
 
             self.set_title("Qwen4 Control Center")
             self.set_decorated(False)
@@ -1501,6 +1777,51 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             self.cyber_card.set_tooltip_text(tr["cyber_tooltip"])
             self.shell.pack_start(self.cyber_card, False, False, 0)
 
+            # ── Vision (Imagens / Screenshots — padrao OFF p/ ClassLRU + MTP maximos) ──
+            vtr_init = build_tray_vision_strings(
+                detected_gpu_info, self.ctrl.ctx, active_lang, available=self.ctrl.vision_available
+            )
+            vision_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            vision_row.set_margin_top(9)
+            vision_row.set_margin_bottom(9)
+            vision_row.set_margin_start(12)
+            vision_row.set_margin_end(12)
+
+            vision_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            vision_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+            self.lbl_vision_title = Gtk.Label(label=vtr_init["title"])
+            self.lbl_vision_title.set_xalign(0.0)
+            self.lbl_vision_title.get_style_context().add_class("card-title")
+
+            self.lbl_vision_pill = Gtk.Label(label=vtr_init["pill"])
+            self.lbl_vision_pill.get_style_context().add_class("cyber-warn-badge")
+            if not vtr_init["pill_warn"]:
+                self.lbl_vision_pill.get_style_context().add_class("fast")
+            self.lbl_vision_pill.set_tooltip_text(vtr_init["tooltip"])
+
+            vision_hdr.pack_start(self.lbl_vision_title, False, False, 0)
+            vision_hdr.pack_start(self.lbl_vision_pill, False, False, 0)
+
+            self.lbl_vision_sub = Gtk.Label(label=vtr_init["sub_off"])
+            self.lbl_vision_sub.set_xalign(0.0)
+            self.lbl_vision_sub.get_style_context().add_class("card-sub")
+
+            vision_text.pack_start(vision_hdr, False, False, 0)
+            vision_text.pack_start(self.lbl_vision_sub, False, False, 0)
+
+            self.vision_switch = Gtk.Switch()
+            self.vision_switch.set_valign(Gtk.Align.CENTER)
+            self.vision_switch.get_style_context().add_class("vision-switch")
+            self.vision_switch.set_tooltip_text(vtr_init["tooltip"])
+            self.vision_switch.connect("state-set", self._on_vision_toggled)
+
+            vision_row.pack_start(vision_text, True, True, 0)
+            vision_row.pack_end(self.vision_switch, False, False, 0)
+
+            self.vision_card = GlowGlassCard(vision_row, on_click=None, radius=13, active=False)
+            self.vision_card.set_tooltip_text(vtr_init["tooltip"])
+            self.shell.pack_start(self.vision_card, False, False, 0)
+
             # ── Telemetria ao vivo (VRAM + RAM) ────────────────────────────
             lbl_t = Gtk.Label(label=tr["section_telemetry"])
             lbl_t.set_xalign(0.0)
@@ -1601,6 +1922,12 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             self.ctrl.set_cyber_mode_async(desired)
             return True
 
+        def _on_vision_toggled(self, _sw: Any, desired: bool) -> bool:
+            if self._syncing_vision:
+                return False
+            self.ctrl.set_vision_mode_async(desired)
+            return True
+
         def position_top_right(self) -> None:
             display = Gdk.Display.get_default()
             mon = display.get_primary_monitor() or display.get_monitor(0)
@@ -1632,6 +1959,8 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             gpu_temp_c: Optional[int] = None,
             cyber_on: bool = False,
             cyber_available: bool = False,
+            vision_on: bool = False,
+            vision_available: bool = False,
         ) -> None:
             self._syncing_switch = True
             try:
@@ -1655,29 +1984,31 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
 
             ctx_k = f"{ctx // 1024}K" if ctx >= 1024 else str(ctx)
             cyber_tag = (" · Cyber ⚡" if has_cyber_merged else " · Cyber ⚠") if cyber_on else ""
+            vision_tag = " · 📷" if (vision_on and vision_available) else ""
+            extra_tag = cyber_tag + vision_tag
             if state == "on":
                 sh_ctx.add_class("is-on")
                 sub_ctx.add_class("online")
-                self.lbl_sub.set_text(tr["status_on"].format(ctx=ctx_k, port=port) + cyber_tag)
+                self.lbl_sub.set_text(tr["status_on"].format(ctx=ctx_k, port=port) + extra_tag)
             elif state == "busy":
                 sh_ctx.add_class("is-on")
                 sub_ctx.add_class("busy")
-                self.lbl_sub.set_text(tr["status_busy"].format(ctx=ctx_k, port=port) + cyber_tag)
+                self.lbl_sub.set_text(tr["status_busy"].format(ctx=ctx_k, port=port) + extra_tag)
             elif state == "external":
                 sh_ctx.add_class("is-on")
                 sub_ctx.add_class("online")
-                self.lbl_sub.set_text(tr["status_ext"].format(ctx=ctx_k, port=port) + cyber_tag)
+                self.lbl_sub.set_text(tr["status_ext"].format(ctx=ctx_k, port=port) + extra_tag)
             elif state == "external_busy":
                 sh_ctx.add_class("is-on")
                 sub_ctx.add_class("busy")
-                self.lbl_sub.set_text(tr["status_ext_busy"].format(ctx=ctx_k, port=port) + cyber_tag)
+                self.lbl_sub.set_text(tr["status_ext_busy"].format(ctx=ctx_k, port=port) + extra_tag)
             elif state == "starting":
                 sh_ctx.add_class("is-on")
                 sub_ctx.add_class("starting")
-                self.lbl_sub.set_text(tr["status_starting"].format(ctx=ctx_k, port=port) + cyber_tag)
+                self.lbl_sub.set_text(tr["status_starting"].format(ctx=ctx_k, port=port) + extra_tag)
             else:
                 sh_ctx.remove_class("is-on")
-                self.lbl_sub.set_text(tr["status_off"].format(ctx=ctx_k, port=port) + cyber_tag)
+                self.lbl_sub.set_text(tr["status_off"].format(ctx=ctx_k, port=port) + extra_tag)
 
             for c_val, card in self.mode_cards.items():
                 card.set_active(c_val == ctx)
@@ -1716,6 +2047,43 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 self.cyber_card.set_tooltip_text(tr["cyber_tooltip"])
                 self.cyber_switch.set_tooltip_text(tr["cyber_tooltip"])
                 self.lbl_cyber_warn.set_tooltip_text(tr["cyber_tooltip"])
+
+            # Atualiza card do Vision (switch, pill dinamica 128K vs 256K e tooltip)
+            vtr = build_tray_vision_strings(detected_gpu_info, ctx, active_lang, available=vision_available)
+            self._syncing_vision = True
+            try:
+                eff_vision = bool(vision_on and vision_available)
+                self.vision_switch.set_sensitive(vision_available and state != "starting")
+                self.vision_switch.set_active(eff_vision)
+                self.vision_switch.set_state(eff_vision)
+            finally:
+                self._syncing_vision = False
+
+            self.vision_card.set_active(bool(vision_on and vision_available))
+            self.lbl_vision_pill.set_text(vtr["pill"])
+            vp_ctx = self.lbl_vision_pill.get_style_context()
+            vsub_ctx = self.lbl_vision_sub.get_style_context()
+            if vtr["pill_warn"]:
+                vp_ctx.remove_class("fast")
+            else:
+                vp_ctx.add_class("fast")
+            if vision_on and vision_available:
+                vp_ctx.add_class("active")
+                if vtr["pill_warn"]:
+                    vsub_ctx.remove_class("vision-active")
+                    vsub_ctx.add_class("cyber-active")
+                else:
+                    vsub_ctx.remove_class("cyber-active")
+                    vsub_ctx.add_class("vision-active")
+                self.lbl_vision_sub.set_text(vtr["sub_on"])
+            else:
+                vp_ctx.remove_class("active")
+                vsub_ctx.remove_class("vision-active")
+                vsub_ctx.remove_class("cyber-active")
+                self.lbl_vision_sub.set_text(vtr["sub_off"])
+            self.vision_card.set_tooltip_text(vtr["tooltip"])
+            self.vision_switch.set_tooltip_text(vtr["tooltip"])
+            self.lbl_vision_pill.set_tooltip_text(vtr["tooltip"])
 
             if vram_u is not None and vram_t:
                 ratio = max(0.0, min(1.0, vram_u / vram_t))
@@ -1770,8 +2138,11 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             self.cyber_mode: bool = False  # Default sempre OFF (preserva velocidade maxima)
             self.cyber_merged: bool = CYBER_MERGED_PATH.exists()
             self.cyber_available: bool = self.cyber_merged or CYBER_LORA_PATH.exists()
+            self.vision_mode: bool = False  # Default sempre OFF (0 VRAM; libera ClassLRU + MTP ate 256K)
+            self.vision_available: bool = has_vision_mmproj()
             self._syncing_toggle_menu: bool = False
             self._syncing_cyber_menu: bool = False
+            self._syncing_vision_menu: bool = False
             self._pulse_tid: Optional[int] = None
             self._pulse_phase: bool = False
             self._last_gpu_temp: Optional[int] = None
@@ -1817,6 +2188,15 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             self.item_cyber.connect("toggled", self._on_menu_cyber_toggled)
             self.menu.append(self.item_cyber)
 
+            vtr_menu = build_tray_vision_strings(
+                detected_gpu_info, self.ctx, active_lang, available=self.vision_available
+            )
+            self.item_vision = Gtk.CheckMenuItem(label=vtr_menu["menu_off"])
+            self.item_vision.set_active(False)
+            self.item_vision.set_sensitive(self.vision_available)
+            self.item_vision.connect("toggled", self._on_menu_vision_toggled)
+            self.menu.append(self.item_vision)
+
             self.menu.append(Gtk.SeparatorMenuItem())
 
             self.item_web = Gtk.MenuItem(label=tr["menu_web"].format(port=self.port))
@@ -1860,6 +2240,11 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             if self._syncing_cyber_menu:
                 return
             self.set_cyber_mode_async(bool(item.get_active()))
+
+        def _on_menu_vision_toggled(self, item: Any) -> None:
+            if self._syncing_vision_menu:
+                return
+            self.set_vision_mode_async(bool(item.get_active()))
 
         def _start_pulse(self) -> None:
             if self._pulse_tid is None:
@@ -1974,6 +2359,18 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             finally:
                 self._syncing_cyber_menu = False
 
+            vtr_cur = build_tray_vision_strings(
+                detected_gpu_info, self.ctx, active_lang, available=self.vision_available
+            )
+            self._syncing_vision_menu = True
+            try:
+                vision_lbl = vtr_cur["menu_on"] if (self.vision_mode and self.vision_available) else vtr_cur["menu_off"]
+                self.item_vision.set_label(vision_lbl)
+                self.item_vision.set_sensitive(self.vision_available and state != "starting")
+                self.item_vision.set_active(bool(self.vision_mode and self.vision_available))
+            finally:
+                self._syncing_vision_menu = False
+
             self.item_web.set_label(tr["menu_web"].format(port=self.port))
             self.panel.update_view(
                 state,
@@ -1987,6 +2384,8 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 gpu_temp_c=eff_temp,
                 cyber_on=self.cyber_mode,
                 cyber_available=self.cyber_available,
+                vision_on=self.vision_mode,
+                vision_available=self.vision_available,
             )
             return False
 
@@ -2007,6 +2406,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 ru, ra, rt = get_ram_usage_gb()
                 self.cyber_merged = CYBER_MERGED_PATH.exists()
                 self.cyber_available = self.cyber_merged or CYBER_LORA_PATH.exists()
+                self.vision_available = has_vision_mmproj()
                 proc_alive = self.proc is not None and self.proc.poll() is None
                 health_state = probe_server_status(self.port)
                 tcp_listening = (health_state != "down") or is_tcp_port_open(self.port)
@@ -2083,12 +2483,16 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
 
         def _start_server_sync(self) -> bool:
             self._last_block_reason = ""
+            self.vision_available = has_vision_mmproj()
+            eff_vision = bool(self.vision_mode and self.vision_available)
             try:
                 if str(SCRIPT_DIR) not in sys.path:
                     sys.path.insert(0, str(SCRIPT_DIR))
                 from doctor import detect_gpu as _detect_gpu_live  # noqa: E402
 
-                ok_vram, block_msg = check_tray_vram_preflight(_detect_gpu_live(), self.ctx, active_lang)
+                ok_vram, block_msg = check_tray_vram_preflight(
+                    _detect_gpu_live(), self.ctx, active_lang, vision_on=eff_vision
+                )
                 if not ok_vram:
                     self._last_block_reason = block_msg
                     return False
@@ -2107,6 +2511,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 cyber_arg = "on" if self.cyber_mode else "standby"
             else:
                 cyber_arg = "off"
+            vision_arg = "auto" if eff_vision else "off"
             cmd = [
                 sys.executable,
                 str(SCRIPT_DIR / "run_safe.py"),
@@ -2119,6 +2524,8 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 "auto",
                 "--cyber-mode",
                 cyber_arg,
+                "--vision",
+                vision_arg,
             ]
             self.proc = subprocess.Popen(
                 cmd,
@@ -2131,7 +2538,7 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 if self.proc is None or self.proc.poll() is not None:
                     return False
                 if probe_server_health(self.port, timeout_s=0.6):
-                    sync_opencode_context(self.ctx, self.port)
+                    sync_opencode_context(self.ctx, self.port, vision_enabled=eff_vision)
                     return True
                 time.sleep(0.5)
             return False
@@ -2180,6 +2587,8 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
             def worker() -> None:
                 self._stop_server_sync()
                 self.cyber_mode = False
+                self.vision_mode = False
+                sync_opencode_context(self.ctx, self.port, vision_enabled=False)
                 self.busy = False
                 vu2, vt2 = get_vram_usage_gb()
                 ru2, ra2, rt2 = get_ram_usage_gb()
@@ -2193,7 +2602,8 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 return
             self.ctx = ctx_val
             save_profile_fields({"recommended_ctx": ctx_val, "kv_profile": "auto", "configured_by_user": True})
-            sync_opencode_context(ctx_val, self.port)
+            eff_vision = bool(self.vision_mode and self.vision_available)
+            sync_opencode_context(ctx_val, self.port, vision_enabled=eff_vision)
 
             vu, vt = get_vram_usage_gb()
             ru, ra, rt = get_ram_usage_gb()
@@ -2206,7 +2616,9 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                         sys.path.insert(0, str(SCRIPT_DIR))
                     from doctor import detect_gpu as _detect_gpu_live  # noqa: E402
 
-                    ok_vram, reason = check_tray_vram_preflight(_detect_gpu_live(), ctx_val, active_lang)
+                    ok_vram, reason = check_tray_vram_preflight(
+                        _detect_gpu_live(), ctx_val, active_lang, vision_on=eff_vision
+                    )
                     if not ok_vram:
                         vram_warn = reason
                 except Exception:
@@ -2352,6 +2764,86 @@ def run_tray(show_on_start: bool = False, lang_override: str = "") -> int:
                 ru2, ra2, rt2 = get_ram_usage_gb()
                 GLib.idle_add(self.apply_ui, self.state, vu2, vt2, ru2, ra2, rt2)
                 GLib.idle_add(self.notify, tr["notif_cyber_ext_title"], tr["notif_cyber_ext_body"])
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def set_vision_mode_async(self, desired: bool) -> None:
+            if self.busy:
+                return
+            self.vision_available = has_vision_mmproj()
+            vtr = build_tray_vision_strings(
+                detected_gpu_info, self.ctx, active_lang, available=self.vision_available
+            )
+            if not self.vision_available:
+                self.vision_mode = False
+                vu, vt, gtemp = get_gpu_telemetry()
+                ru, ra, rt = get_ram_usage_gb()
+                self.apply_ui(self.state, vu, vt, ru, ra, rt, gtemp)
+                self.notify(vtr["notif_on_title"], vtr["notif_on_hot"])
+                return
+
+            if self.state == "off":
+                self.vision_mode = desired
+                sync_opencode_context(self.ctx, self.port, vision_enabled=desired)
+                vu, vt, gtemp = get_gpu_telemetry()
+                ru, ra, rt = get_ram_usage_gb()
+                self.apply_ui("off", vu, vt, ru, ra, rt, gtemp)
+                if desired:
+                    self.notify(vtr["notif_on_title"], vtr["notif_on_armed"])
+                else:
+                    self.notify(vtr["notif_off_title"], vtr["notif_off_armed"])
+                return
+
+            if self.state not in ("on", "busy", "external", "external_busy"):
+                return
+
+            self.busy = True
+
+            def worker() -> None:
+                if self.state in ("on", "busy") and self.proc is not None:
+                    prev_vision = self.vision_mode
+                    self.vision_mode = desired
+                    GLib.idle_add(
+                        self.apply_ui, "starting", *get_vram_usage_gb(), *get_ram_usage_gb()
+                    )
+                    self._stop_server_sync()
+                    ok = self._start_server_sync()
+                    self.busy = False
+                    vu2, vt2, gtemp2 = get_gpu_telemetry()
+                    ru2, ra2, rt2 = get_ram_usage_gb()
+                    if ok:
+                        GLib.idle_add(self.apply_ui, "on", vu2, vt2, ru2, ra2, rt2, gtemp2)
+                        GLib.idle_add(
+                            self.notify,
+                            vtr["notif_on_title"] if desired else vtr["notif_off_title"],
+                            vtr["notif_on_hot"] if desired else vtr["notif_off_hot"],
+                        )
+                    else:
+                        self._stop_server_sync()
+                        self.vision_mode = prev_vision
+                        sync_opencode_context(self.ctx, self.port, vision_enabled=False)
+                        GLib.idle_add(self.apply_ui, "off", vu2, vt2, ru2, ra2, rt2, gtemp2)
+                        if self._last_block_reason:
+                            reason = self._last_block_reason
+                            GLib.idle_add(
+                                self.panel.lbl_sub.set_text,
+                                f"⚠ {tr['notif_vram_block_title']} ({self._ctx_short()})",
+                            )
+                            GLib.idle_add(self.notify, tr["notif_vram_block_title"], reason)
+                        else:
+                            GLib.idle_add(
+                                self.notify,
+                                vtr["notif_fail_title"],
+                                tr["notif_fail_body"].format(log=LOG_PATH.name),
+                            )
+                    return
+
+                self.busy = False
+                self.vision_mode = False
+                vu2, vt2, gtemp2 = get_gpu_telemetry()
+                ru2, ra2, rt2 = get_ram_usage_gb()
+                GLib.idle_add(self.apply_ui, self.state, vu2, vt2, ru2, ra2, rt2, gtemp2)
+                GLib.idle_add(self.notify, vtr["notif_ext_title"], vtr["notif_ext_body"])
 
             threading.Thread(target=worker, daemon=True).start()
 
