@@ -7,6 +7,7 @@ CTX ?= 0
 KV_PROFILE ?=
 CYBER ?= off
 VISION ?= auto
+MTP ?= auto
 ENGINE ?= auto
 PORT ?= 0
 LABEL ?= baseline-ik-llama
@@ -105,7 +106,7 @@ estimate:
 	@$(PYTHON) scripts/doctor.py --mode estimate
 
 dry:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --cyber-mode "$(CYBER)" --vision "$(VISION)" --engine "$(ENGINE)" --dry-run
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --cyber-mode "$(CYBER)" --vision "$(VISION)" --mtp "$(MTP)" --engine "$(ENGINE)" --dry-run
 
 download-mmproj:
 	@mkdir -p models/mmproj
@@ -158,10 +159,10 @@ download:
 	fi
 
 server:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --cyber-mode "$(CYBER)" --vision "$(VISION)" --engine "$(ENGINE)"
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --cyber-mode "$(CYBER)" --vision "$(VISION)" --mtp "$(MTP)" --engine "$(ENGINE)"
 
 server-big:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx 262144 --kv-profile auto --cyber-mode "$(CYBER)" --vision "$(VISION)" --engine "$(ENGINE)"
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx 262144 --kv-profile auto --cyber-mode "$(CYBER)" --vision "$(VISION)" --mtp "$(MTP)" --engine "$(ENGINE)"
 
 tray:
 	@setsid -f $(PYTHON) scripts/tray_app.py --show </dev/null >/dev/null 2>&1
@@ -213,7 +214,7 @@ full:
 		--open-browser
 
 web:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --vision "$(VISION)" --open-browser
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --vision "$(VISION)" --mtp "$(MTP)" --open-browser
 
 bench: bench-baseline
 

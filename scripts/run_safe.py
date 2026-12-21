@@ -240,6 +240,103 @@ MMPROJ_DEFAULT_DIR = Path("models/mmproj")
 MMPROJ_DEFAULT_PATH = MMPROJ_DEFAULT_DIR / "mmproj-BF16.gguf"
 # Medido na RTX 3060 12 GB: mmproj-BF16.gguf (861 MiB) + buffer ViT CUDA (~310 MiB) = ~1.15 GiB (~1.20 GiB seguro)
 MMPROJ_VRAM_GB = 1.20
+MTP_MODE_CHOICES = ("auto", "on", "off")
+MTP_DEFAULT_N_MAX = 3
+MTP_DEFAULT_P_MIN = "0.65"
+
+
+def detect_gguf_mtp_head(model_path: Path, max_scan_bytes: int = 24 * 1024 * 1024) -> bool:
+    """Detecta se o GGUF contem a cabeca embutida NextN/MTP (nextn.eh_proj.weight) em <15 ms (stdlib puro)."""
+    try:
+        if not model_path.is_file():
+            return False
+        needle = b"nextn.eh_proj.weight"
+        overlap = len(needle) - 1
+        prev_tail = b""
+        remaining = max_scan_bytes
+        with model_path.open("rb") as fh:
+            while remaining > 0:
+                chunk = fh.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                if needle in (prev_tail + chunk):
+                    return True
+                prev_tail = chunk[-overlap:] if len(chunk) >= overlap else (prev_tail + chunk)[-overlap:]
+                remaining -= len(chunk)
+    except OSError:
+        return False
+    return False
+
+
+def estimate_mtp_vram_gb(ctx_size: int) -> float:
+    """
+    Estima VRAM extra do built-in draft-mtp (Qwen4 blk.40 + KV q8_0 + checkpoints recorrentes) no mainline llama.cpp.
+    Calibrado na RTX 3060 12 GB: ~1.40 GiB em 128K Q8_0 (4096 MiB LRU -> 10.75 GiB) e ~1.95 GiB em 256K Q8_0.
+    """
+    return round(0.85 + 0.55 * (max(1, ctx_size) / 131072.0), 2)
+
+
+def resolve_mtp_config(
+    gpu: GPUInfo,
+    ctx_size: int,
+    kv_profile: str,
+    n_cpu_moe: int,
+    backbone_gb: float,
+    engine_kind: str,
+    ubatch_size: int,
+    has_mtp_head: bool,
+    mtp_mode: str = "auto",
+    qwen4: bool = True,
+    cyber_mode: str = "off",
+    base_extra_core_gb: float = 0.0,
+) -> Tuple[bool, float, str, Optional[str]]:
+    """
+    Resolve (mtp_enabled, mtp_vram_gb, effective_mode, error_msg) para Adaptive MTP no mainline llama.cpp.
+    - 'auto': ativa draft-mtp (n_max=3, p_min=0.65, KV q8_0) apenas no mainline llama.cpp + CUDA > 8.5 GB
+      + Qwen4 com blk.40 nextn presente + folga confortavel (>= DISPLAY_HEADROOM + 1.50 GiB p/ ClassLRU).
+    - 'on'  : forca Adaptive MTP (retorna error_msg se GGUF nao tiver blk.40 ou engine nao suportar).
+    - 'off' : desativa MTP, devolvendo 100% da VRAM extra ao ClassLRU.
+    """
+    mode = (mtp_mode or "auto").strip().lower()
+    if mode == "off" or not qwen4:
+        return False, 0.0, "off", None
+
+    mtp_vram = estimate_mtp_vram_gb(ctx_size) if (gpu.detected and gpu.backend == "cuda") else 0.0
+
+    if mode == "on":
+        if engine_kind != "llama.cpp":
+            return (
+                False,
+                0.0,
+                "off",
+                "Adaptive MTP (--mtp on) requer mainline llama.cpp (no ik_llama.cpp o ganho medido foi apenas +2.4%).",
+            )
+        if not has_mtp_head:
+            return (
+                False,
+                0.0,
+                "off",
+                "Modelo GGUF selecionado nao contem tensores NextN/MTP (nextn.eh_proj.weight) — desative com --mtp off.",
+            )
+        return True, mtp_vram, "on", None
+
+    # Modo 'auto'
+    if engine_kind != "llama.cpp" or not has_mtp_head or cyber_mode == "on":
+        return False, 0.0, "off", None
+    if not gpu.detected or gpu.backend != "cuda" or gpu.vram_gb <= 8.5:
+        return False, 0.0, "off", None
+
+    ubatch_extra_gb = 0.65 if ubatch_size >= 2048 else 0.0
+    base_gb = (2.70 if ctx_size >= 131072 else 2.60) + ubatch_extra_gb + max(0.0, base_extra_core_gb)
+    est_kv = estimate_kv_cache_gb(
+        ctx_size, gpu.vram_gb, kv_profile=kv_profile, backend=gpu.backend, has_ictk=False
+    )
+    static_moe_gb = estimate_static_moe_gb(n_cpu_moe, backbone_gb)
+    spare_after_mtp = gpu.vram_free_gb - (base_gb + static_moe_gb + est_kv + mtp_vram)
+    # Garante pelo menos ~1.50 GiB livres para ClassLRU alem da reserva do monitor
+    if spare_after_mtp >= DISPLAY_HEADROOM_GB + 1.50:
+        return True, mtp_vram, "auto-on", None
+    return False, 0.0, "off", None
 
 
 def find_mmproj_path(
@@ -887,6 +984,9 @@ def build_command(
     ubatch_size: int = 0,
     mmproj_path: Optional[Path] = None,
     mmproj_offload: bool = True,
+    mtp_enabled: bool = False,
+    mtp_n_max: int = MTP_DEFAULT_N_MAX,
+    mtp_p_min: str = MTP_DEFAULT_P_MIN,
 ) -> Tuple[List[str], List[Tuple[str, str]]]:
     """Monta comando seguro + lista explicativa (flag, motivo)."""
     # Quando o binario ainda nao existe (dry-run), usa conjunto padrao do engine alvo
@@ -944,6 +1044,11 @@ def build_command(
             "-b",
             "--moe-cache-mib",
             "--moe-cache-cpu-share",
+            "--spec-type",
+            "--spec-draft-n-max",
+            "--spec-draft-p-min",
+            "--spec-draft-type-k",
+            "--spec-draft-type-v",
             "--lora",
             "--lora-scaled",
             "--lora-init-without-apply",
@@ -1120,6 +1225,36 @@ def build_command(
             )
         )
 
+    # Adaptive MTP (draft-mtp embutido blk.40 no mainline llama.cpp): +31% a +65% no decode com p_min=0.65
+    already_spec = any(f in extra_args for f in ("--spec-type", "-md", "--model-draft", "--spec-draft-model"))
+    if (
+        qwen4
+        and mtp_enabled
+        and (not already_spec)
+        and engine_kind == "llama.cpp"
+        and has_flag("--spec-type")
+        and has_flag("--spec-draft-n-max")
+        and has_flag("--spec-draft-p-min")
+    ):
+        cmd.extend(
+            [
+                "--spec-type",
+                "draft-mtp",
+                "--spec-draft-n-max",
+                str(mtp_n_max),
+                "--spec-draft-p-min",
+                str(mtp_p_min),
+            ]
+        )
+        if has_flag("--spec-draft-type-k") and has_flag("--spec-draft-type-v"):
+            cmd.extend(["--spec-draft-type-k", "q8_0", "--spec-draft-type-v", "q8_0"])
+        explanations.append(
+            (
+                f"--spec-type draft-mtp (n={mtp_n_max}, p>={mtp_p_min})",
+                "TURBO ADAPTIVE MTP (mainline): usa blk.40 embutido com gate de confianca (+31% a +65% decode; 89-92 tok/s em coding, LCP intacto).",
+            )
+        )
+
     # Cybersec Mode LoRA (opcional, somente Qwen4): on (ativo no boot) ou standby (hot-toggle via POST /lora-adapters)
     already_lora = any(f in extra_args for f in ("--lora", "--lora-scaled"))
     if qwen4 and (not already_lora) and cyber_lora_path is not None and has_flag("--lora"):
@@ -1234,6 +1369,13 @@ def main() -> int:
         "--mmproj",
         default="",
         help="Caminho explicito para o arquivo mmproj GGUF (vazio = auto-detecta pasta do modelo ou models/mmproj/)",
+    )
+    parser.add_argument(
+        "--mtp",
+        dest="mtp_mode",
+        choices=list(MTP_MODE_CHOICES),
+        default="auto",
+        help="Adaptive MTP (Qwen4 blk.40 no mainline): auto (ativa em GPUs >8.5GB c/ folga), on ou off",
     )
     parser.add_argument("--extra-args", default="", help="Flags extras opcionais")
     parser.add_argument("--allow-unsafe", action="store_true", help="Permite continuar mesmo com combinacoes bloqueadas")
@@ -1358,7 +1500,23 @@ def main() -> int:
         qwen4=qwen4,
         base_extra_core_gb=base_extra_core_gb,
     )
-    total_extra_core_gb = round(base_extra_core_gb + mmproj_vram_gb, 2)
+    # Adaptive MTP (draft-mtp embutido blk.40 no mainline llama.cpp): auto-detecta tensores nextn e folga de VRAM
+    has_mtp_head = detect_gguf_mtp_head(model_path) if qwen4 else False
+    mtp_enabled, mtp_vram_gb, _eff_mtp_mode, mtp_err = resolve_mtp_config(
+        gpu=gpu,
+        ctx_size=ctx_size,
+        kv_profile=kv_profile,
+        n_cpu_moe=n_cpu_moe,
+        backbone_gb=backbone_gb,
+        engine_kind=engine_kind,
+        ubatch_size=ubatch_size,
+        has_mtp_head=has_mtp_head,
+        mtp_mode=args.mtp_mode,
+        qwen4=qwen4,
+        cyber_mode=resolved_cyber_mode,
+        base_extra_core_gb=round(base_extra_core_gb + mmproj_vram_gb, 2),
+    )
+    total_extra_core_gb = round(base_extra_core_gb + mmproj_vram_gb + mtp_vram_gb, 2)
 
     warnings, errors = check_guardrails(
         gpu,
@@ -1381,6 +1539,11 @@ def main() -> int:
             warnings.append(mmproj_missing_err)
         else:
             errors.append(mmproj_missing_err)
+    if mtp_err:
+        if args.dry_run:
+            warnings.append(mtp_err)
+        else:
+            errors.append(mtp_err)
     if engine_kind in ("ik_llama.cpp", "llama.cpp") and gpu.backend == "cuda":
         arch_warn = check_cuda_arch_mismatch(gpu, Path(f"third_party/{engine_kind}"))
         if arch_warn:
@@ -1469,6 +1632,7 @@ def main() -> int:
         ubatch_size=ubatch_size,
         mmproj_path=eff_mmproj_path,
         mmproj_offload=mmproj_offload,
+        mtp_enabled=mtp_enabled,
     )
 
     print("=" * 76)

@@ -768,6 +768,132 @@ class TestSlice2ArchAndUi(unittest.TestCase):
             out_v1 = json.loads(cfg_v1.read_text(encoding="utf-8"))
             self.assertEqual(out_v1["provider"]["qwen4-local"]["models"]["qwen4-35b-a3b"]["limit"]["context"], 131072)
 
+    def test_adaptive_mtp_auto_detection_and_vram_budget(self) -> None:
+        gpu_12gb = _make_gpu(name="NVIDIA GeForce RTX 3060", vram_gb=12.0, vram_free_gb=11.4, compute_cap="8.6", pcie_gen=4)
+        gpu_6gb = _make_gpu(
+            name="NVIDIA GeForce GTX 1660 SUPER",
+            vram_gb=6.0,
+            vram_free_gb=5.4,
+            compute_cap="7.5",
+            has_tensor_cores=False,
+            est_bandwidth_gbs=336.0,
+            pcie_gen=3,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stock = root / "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+            stock.write_bytes(b"GGUF\x00\x00blk.40.nextn.eh_proj.weight\x00")
+            cyber = root / "Qwen4-35B-A3B-Cyber-IQ4_XS.gguf"
+            cyber.write_bytes(b"GGUF\x00\x00blk.39.ffn_down_exps.weight\x00")
+            missing = root / "missing.gguf"
+
+            self.assertTrue(run_safe.detect_gguf_mtp_head(stock))
+            self.assertFalse(run_safe.detect_gguf_mtp_head(cyber))
+            self.assertFalse(run_safe.detect_gguf_mtp_head(missing))
+
+            # 12 GB Ampere mainline @ 128K (with Vision GPU 1.20 GiB) -> MTP auto-ON!
+            en1, vram1, mode1, err1 = run_safe.resolve_mtp_config(
+                gpu_12gb, 131072, "auto", 40, 21.5, "llama.cpp", 2048,
+                has_mtp_head=True, mtp_mode="auto", qwen4=True, base_extra_core_gb=run_safe.MMPROJ_VRAM_GB,
+            )
+            self.assertTrue(en1)
+            self.assertEqual(vram1, 1.40)
+            self.assertEqual(mode1, "auto-on")
+            self.assertIsNone(err1)
+
+            # 12 GB Ampere mainline @ 256K WITHOUT Vision -> MTP auto-ON!
+            en2, vram2, mode2, _ = run_safe.resolve_mtp_config(
+                gpu_12gb, 262144, "auto", 40, 21.5, "llama.cpp", 2048,
+                has_mtp_head=True, mtp_mode="auto", qwen4=True, base_extra_core_gb=0.0,
+            )
+            self.assertTrue(en2)
+            self.assertEqual(vram2, 1.95)
+            self.assertEqual(mode2, "auto-on")
+
+            # 12 GB Ampere mainline @ 256K WITH Vision GPU -> auto-OFF cleanly to protect ClassLRU + monitor
+            en3, vram3, mode3, _ = run_safe.resolve_mtp_config(
+                gpu_12gb, 262144, "auto", 40, 21.5, "llama.cpp", 2048,
+                has_mtp_head=True, mtp_mode="auto", qwen4=True, base_extra_core_gb=run_safe.MMPROJ_VRAM_GB,
+            )
+            self.assertFalse(en3)
+            self.assertEqual(vram3, 0.0)
+            self.assertEqual(mode3, "off")
+
+            # Cyber merged (no nextn head) -> auto-OFF cleanly; explicit --mtp on returns clear error
+            en4, _, _, err4 = run_safe.resolve_mtp_config(
+                gpu_12gb, 131072, "auto", 40, 21.5, "llama.cpp", 2048,
+                has_mtp_head=False, mtp_mode="auto", qwen4=True,
+            )
+            self.assertFalse(en4)
+            self.assertIsNone(err4)
+            en5, _, _, err5 = run_safe.resolve_mtp_config(
+                gpu_12gb, 131072, "auto", 40, 21.5, "llama.cpp", 2048,
+                has_mtp_head=False, mtp_mode="on", qwen4=True,
+            )
+            self.assertFalse(en5)
+            self.assertIsNotNone(err5)
+
+            # 6 GB Turing & ik_llama.cpp & generic GGUF -> auto-OFF
+            en6, _, _, _ = run_safe.resolve_mtp_config(
+                gpu_6gb, 131072, "auto", 40, 21.5, "ik_llama.cpp", 0,
+                has_mtp_head=True, mtp_mode="auto", qwen4=True,
+            )
+            self.assertFalse(en6)
+            en7, _, _, _ = run_safe.resolve_mtp_config(
+                gpu_12gb, 16384, "auto", 0, 5.5, "llama.cpp", 0,
+                has_mtp_head=True, mtp_mode="auto", qwen4=False,
+            )
+            self.assertFalse(en7)
+
+            # build_command emits exact validated Adaptive MTP flags only when enabled on mainline Qwen4
+            cmd_mtp, _ = run_safe.build_command(
+                binary_display="third_party/llama.cpp/build/bin/llama-server",
+                supported_flags=set(),
+                engine_kind="llama.cpp",
+                model_path=stock,
+                mode="server",
+                host="127.0.0.1",
+                port=8080,
+                gpu=gpu_12gb,
+                cpu=_make_cpu(),
+                ngl=99,
+                n_cpu_moe=40,
+                ctx_size=131072,
+                threads=6,
+                moe_cache_mib=3968,
+                kv_profile="auto",
+                extra_args=[],
+                qwen4=True,
+                ubatch_size=2048,
+                mtp_enabled=True,
+            )
+            for req in ("--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "--spec-draft-p-min", "0.65", "--spec-draft-type-k", "q8_0", "--spec-draft-type-v"):
+                self.assertIn(req, cmd_mtp)
+
+            cmd_off, _ = run_safe.build_command(
+                binary_display="third_party/llama.cpp/build/bin/llama-server",
+                supported_flags=set(),
+                engine_kind="llama.cpp",
+                model_path=stock,
+                mode="server",
+                host="127.0.0.1",
+                port=8080,
+                gpu=gpu_12gb,
+                cpu=_make_cpu(),
+                ngl=99,
+                n_cpu_moe=40,
+                ctx_size=131072,
+                threads=6,
+                moe_cache_mib=5120,
+                kv_profile="auto",
+                extra_args=[],
+                qwen4=True,
+                ubatch_size=2048,
+                mtp_enabled=False,
+            )
+            self.assertNotIn("--spec-type", cmd_off)
+
 
 if __name__ == "__main__":
     unittest.main()

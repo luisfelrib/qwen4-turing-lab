@@ -1,6 +1,6 @@
 # qwen4-turing-lab
 
-**Run a 56B-parameter MoE model (`Qwen4-35B-A3B` + `20.5B Engram`) at up to 41.8 tok/s on a 6 GB GTX 1660 SUPER or up to 62.5 tok/s warm decode, 894–1,572 tok/s prefill, and 197K real filled context (43.3 tok/s, 88.4% speed retention, 5/5 executable code PASS) on a 12 GB RTX 3060 — with automatic mainline `llama.cpp` (Ampere+) / `ik_llama.cpp` (Turing) selection, ClassLRU VRAM caching, kernel-level OOM protection, execution-verified coding benchmarks, and a zero-dependency terminal TUI.**
+**Run a 56B-parameter MoE model (`Qwen4-35B-A3B` + `20.5B Engram`) at up to 41.8 tok/s on a 6 GB GTX 1660 SUPER or up to 91.6 tok/s coding / 73.3–89.2 tok/s at 32K filled context (via mainline Adaptive MTP `draft-mtp` + ClassLRU), 894–1,572 tok/s prefill, and 197K real filled context (43.3 tok/s, 88.4% retention, 5/5 executable code PASS) on a 12 GB RTX 3060 — with automatic mainline `llama.cpp` (Ampere+) / `ik_llama.cpp` (Turing) selection, kernel-level OOM protection, execution-verified coding benchmarks, and a zero-dependency terminal TUI.**
 
 ---
 
@@ -34,6 +34,7 @@ Need disk space? `make list-models` shows what is downloaded, and `make clean-mo
 
 ## Latest Updates
 
+- **Adaptive MTP (`draft-mtp`, `n_max=3`, `p_min=0.65`) Auto-Enabled on Mainline Ampere+ (`+31%` to `+65%` Decode!)** — re-evaluating Qwen4's built-in `blk.40` NextN/MTP head on **mainline `llama.cpp`** with probability gating (`--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0.65`) unlocked **`91.6 tok/s`** avg coding decode (**`+57.2%`** over `58.3 tok/s`, peaks `>100 tok/s`), **`89.2 tok/s` coding / `73.3 tok/s` prose at 32K filled context** (**`+39%–65%`**, **100% LCP prefix-cache reuse**), **`72.1 tok/s`** with Vision GPU active (`1.29 GiB` free VRAM), and **`70.9 tok/s` at 256K** (`VISION=off`) — while auto-detecting `nextn.eh_proj.weight` in `<15 ms` (`MTP=auto|on|off`) so Cyber merged GGUF, 6 GB Turing, and generic GGUFs stay rock-solid · [docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md) (also documented why additive `315 KiB` control vectors got an honest `NO-GO` in [docs/CYBERSEC_MODE.md](docs/CYBERSEC_MODE.md))
 - **Mainline `llama.cpp` Auto-Upgrade for Ampere+ (`SM >= 8.0`) + 197K Filled-Context & Execution-Verified Coding Suite** — empirical A/B testing on RTX 3060 12 GB (`SM 8.6`) proved recent mainline `llama.cpp` (with native ClassLRU, `--load-mode mmap --lazy-mode on`, QSA `q8_0` CUDA kernels, and `-ub 2048 -b 2048`) beats `ik_llama.cpp` across every metric: **884–951 tok/s prefill** (up to **1,572 tok/s** with `-ub 8192`), **62.5 tok/s** warm decode / **50.6–52.7 tok/s** filled 32K decode, **-1.25 GB less VRAM**, and **94–99% real LCP prefix-cache reuse** (critical for OpenCode/Pi/Aider). At **197,259 real filled tokens** inside 256K `Q8_0`, decode holds **43.3 tok/s (88.4% retention)** with **5/5 executable code PASS** and zero context-rot hallucinations. Added `make quality-code` (**7/8 = 87.5%** @ **59.1 tok/s**, real isolated `python3 -I` unit-test execution) and `make context-curve` · [docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)
 - **Native Qwen4 Vision (`make download-mmproj`) + Native OpenCode v2 Config (`opencode.example.json`)** — auto-detects `models/mmproj/mmproj-BF16.gguf` (861 MiB) and selects **GPU ViT offload** on `> 8.5 GB` GPUs with headroom (**9/9 accuracy**, **2.67s** HD `1280×720` encode+prefill vs **13.05s** CPU — **5× faster**, **54.5 tok/s** text decode) or **CPU `--no-mmproj-offload`** (**0 MiB VRAM cost**, **9/9 accuracy**) on 6 GB / VRAM-tight cards (`VISION=auto|gpu|cpu|off`). Upgraded [opencode.example.json](opencode.example.json) to native OpenCode v2 `providers` schema (`limit.output: 32768`, `compatibility.reasoningField: "reasoning_content"`, `high`/`low`/`xhigh`/`off` variants, `input: ["text", "image"]`, 600s timeouts, strict offline privacy `policies`) with v2/v1 context sync in `tray_app.py`.
 - **Transparent Dual-GPU Support (`6 GB Turing SM 7.5` + `12 GB Ampere SM 8.6` + `make rebuild`)** — auto-selects `ik_llama.cpp` (+ SM 7.5 patch) on Turing and mainline `llama.cpp` (+ `-ub 2048`) on Ampere+ (`ENGINE=ik_llama.cpp` override always available), applies **ClassLRU-first** budgeting across all 40 MoE layers with zero OOM, and keeps 100% of the GTX 1660 SUPER 6 GB tuning intact · [docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)
@@ -127,7 +128,7 @@ Measured on the exact same host (**AMD Ryzen 5 5600X + 32 GB DDR4 + B550M DS3H +
 | **`256K` `Q8_0` + `-ictk q8_0`** *(auto ultra-long)* | **`4480 MiB`** | **`131.9 tok/s`** | **`52.04 tok/s`** *(+65% vs 1660S)* | `11,001 MiB` | **`~1.26 GB`** | — |
 | `256K` `IQ4_NL` + `-ictk q8_0` *(optional)* | `5760 MiB` | `126.6 tok/s` | `54.19 tok/s` | `10,935 MiB` | `~1.32 GB` | — |
 
-> **Auto-enabled in `make cli` / `make web` / `make full` / `make server`:** [scripts/run_safe.py](scripts/run_safe.py) automatically selects **mainline `llama.cpp` + `-ub 2048 -b 2048` on Ampere+ (`SM >= 8.0`)** (or `ik_llama.cpp` + `-ictk q8_0` on Turing `SM 7.5`; override anytime via `ENGINE=ik_llama.cpp`), uses **ClassLRU-first (`--n-cpu-moe 40`)**, picks validated KV precision (`IQ4_NL` on `<= 8.5 GB` vs. `F16`/`Q8_0` on `12 GB+`), and budgets `--moe-cache-mib <auto> --moe-cache-cpu-share 0.92` from live free VRAM while preserving display headroom.
+> **Auto-enabled in `make cli` / `make web` / `make full` / `make server`:** [scripts/run_safe.py](scripts/run_safe.py) automatically selects **mainline `llama.cpp` + `-ub 2048 -b 2048` + Adaptive MTP (`--mtp auto`, `draft-mtp`, `n_max=3`, `p_min=0.65`) on Ampere+ (`SM >= 8.0`)** when the GGUF includes `blk.40` `nextn` tensors and `>= 1.50 GiB` ClassLRU headroom remains (or `ik_llama.cpp` + `-ictk q8_0` on Turing `SM 7.5`; override anytime via `ENGINE=ik_llama.cpp` or `MTP=off`), uses **ClassLRU-first (`--n-cpu-moe 40`)**, picks validated KV precision (`IQ4_NL` on `<= 8.5 GB` vs. `F16`/`Q8_0` on `12 GB+`), and budgets `--moe-cache-mib <auto> --moe-cache-cpu-share 0.92` from live free VRAM while preserving display headroom.
 
 ### Tier 1C — Mainline `llama.cpp` vs. `ik_llama.cpp` A/B on RTX 3060 12 GB (`SM 8.6`)
 
@@ -138,6 +139,20 @@ Measured on the exact same host (**AMD Ryzen 5 5600X + 32 GB DDR4 + B550M DS3H +
 | `llama.cpp` mainline (`--moe-cache-fit`, `-ub 8192`, `cs=0.00`) | `57.9 tok/s` | **`1,572.7 tok/s`** | `44.9 tok/s` | `75.1%` | `11,032 MiB` |
 | Matched `-ub 2048` (`5120 MiB`, `cs=0.92`) — `ik_llama.cpp` | — | `778.1 tok/s` | `47.3 tok/s` | `0%` | `11,502 MiB` |
 | **Matched `-ub 2048` (`5120 MiB`, `cs=0.92`) — `llama.cpp` mainline** | — | **`884.1 tok/s`** *(+13.6%)* | **`50.6 tok/s`** *(+7.0%)* | **`93.8%`** *(30,761/32,809)* | **`10,252 MiB`** *(-1.25 GB!)* |
+
+### Tier 1D — Adaptive MTP (`draft-mtp`, `n_max=3`, `p_min=0.65`) on Mainline `llama.cpp` (RTX 3060 12 GB)
+
+Measured with Qwen4's built-in `blk.40` NextN head (`--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0.65 --spec-draft-type-k q8_0 --spec-draft-type-v q8_0`, `-ub 2048 -b 2048`, `cs=0.92`, full report in [docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)):
+
+| Config (`RTX 3060 12 GB`, mainline `llama.cpp`) | Short (`8/8`) | Coding (`coding_eval`) | `32K` Filled (`Prose / Code`) | `32K` LCP Hit | Peak VRAM (Free) |
+| :--- | :---: | :---: | :---: | ---: | :---: |
+| `128K Q8_0` baseline (`5248 MiB` LRU, no MTP) | `8/8` (`51.1`) | `5/8` (`58.3 tok/s`) | `52.7 / 54.2 tok/s` PASS | `30,797` | `10,385` (`1,533`) |
+| `128K Q8_0` `draft-mtp` `n=1, p=0.00` (`4096 MiB` LRU) | `8/8` (`62.8`) | **`6/8`** (`76.7 tok/s`, `+31.6%`) | `63.0 / 68.9 tok/s` PASS | `30,797` | `10,728` (`1,182`) |
+| **`128K Q8_0` `draft-mtp` `n=3, p=0.65` (`4096 MiB` LRU)** | **`8/8`** (`66.9`, `+30.9%`) | **`5/8`** (**`91.6 tok/s`, `+57.2%`**) | **`73.3 / 89.2 tok/s`** PASS | **`30,797`** | **`10,746` (`1,171`)** |
+| `128K Q8_0` + **Vision GPU** (`--mmproj`) + `draft-mtp` (`2944 MiB` LRU) | — | **`72.1 tok/s`** *(82.4% accept)* | — | — | `10,621` (`1,289`) |
+| `256K Q8_0` (`VISION=off/cpu`) + `draft-mtp` (`1792 MiB` LRU) | — | **`70.9 tok/s`** *(vs `56.8`, `+24.9%`)* | — | — | `10,999` (`911`) |
+
+*(Honest tradeoff: 32K prefill dips `-8.8%` from `1,021 → 932 tok/s`; at `256K` with Vision on GPU, `run_safe.py` auto-disables MTP to keep ClassLRU + monitor safe—use `VISION=cpu` or `VISION=off` to keep MTP active at `256K`. Cyber merged GGUF lacks `blk.40` `nextn` tensors and skips MTP automatically.)*
 
 ### Real Filled-Context Degradation Curve (`4K → 197K` Tokens in `256K Q8_0`) & Coding Benchmark
 

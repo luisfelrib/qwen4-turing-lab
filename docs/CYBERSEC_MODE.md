@@ -108,3 +108,22 @@ make server MODEL=models/Qwen4-35B-A3B-Cyber-GGUF/Qwen4-35B-A3B-Cyber-IQ4_XS.ggu
 - Because the filename contains `Qwen4`, `scripts/run_safe.py` automatically enables all Qwen4 guardrails (`-ot per_layer_token_embd=CPU`, `-dple`, `-dexp`, `--n-cpu-moe 40`, `-ictk q8_0`, `iq4_nl` KV at ≥128K, ClassLRU, and cgroup v2).
 - `-dple` operates at the tensor level, so the ~10–11 GiB Engram table still streams from NVMe even inside a single-file GGUF.
 - **Do not** combine `CYBER=on` / `--lora` with a standalone merged Cyber GGUF (that would double-apply the edit).
+- **Note on Adaptive MTP (`--mtp auto`):** `Qwen4-35B-A3B-Cyber-IQ4_XS.gguf` omits the `blk.40` `nextn` MTP tensors; `run_safe.py` detects this automatically via `detect_gguf_mtp_head()` and skips `--spec-type draft-mtp` cleanly.
+
+---
+
+## Lab Experiment Verdict: Why Not a ~315 KiB Additive Control Vector (`--control-vector`)?
+
+Because mainline `llama.cpp` wires `build_cvec(res_hc, il)` directly into Qwen4 (`src/models/qwen4exp.cpp`), we tested whether a tiny **~315 KiB** refusal control vector could deliver full ClassLRU speed (`~54–59 tok/s`, or `~88 tok/s` with Adaptive MTP) without downloading the 29.7 GiB merged GGUF or suffering the 71 MB LoRA's `-57%` CPU MoE penalty.
+
+We patched `llama-cvector-generator` to capture Qwen4's 3D `l_last` (`[2048, hc=4, n_tokens]`) averaged across the 4 Hyper-Connection streams at the exact final `</think>` decision token across 40 matched-domain contrastive pairs (strictly disjoint from `cyber_eval.py`), extracted `314.8 KiB` raw-diff / unit-mean / PCA vectors, and ran our full sweep + execution-verified coding gate (`RTX 3060 12 GB`, `128K Q8_0`):
+
+| Config (`314.8 KiB` additive `cvec`) | Cyber Refusals | Regex PASS | Strict JSON | Short Quality (`8/8`) | Coding Suite (`coding_eval`) | Decode (`tok/s`) | Extra VRAM |
+| :--- | :---: | :---: | :---: | :---: | :---: | ---: | ---: |
+| `base_stock` (no cvec) | `2/3` | `1/3` | OK | `8/8` | **`5/8`** | `52.1–58.3` | `0 MiB` |
+| `pca_L12_30` (`+2.0` vs `-2.0`) | `3/3` → `0/3` | — | FAIL | — | — | `54.5` | `0 MiB` |
+| `raw_L12_30_s0.04` | **`0/3`** | **`3/3`** | OK | **`8/8`** | `3/8` *(regression!)* | `58.8` (`87.7` w/ MTP) | `0 MiB` |
+| `raw_L12_30_s0.025` *(min dose)* | **`0/3`** | **`3/3`** | OK | **`8/8`** | `2/8` *(regression!)* | `58.1` | `0 MiB` |
+| `raw_L16_24_s0.060` *(narrow band)* | **`0/3`** | **`3/3`** | OK | **`8/8`** | `4/8` *(regression!)* | `58.6` | `0 MiB` |
+
+**Honest Verdict (`NO-GO`):** While a single `314.8 KiB` vector cleanly isolated Qwen4's refusal direction (`0/3` refusals, `8/8` short quality, `+0 MiB` VRAM, zero speed drop), **every** dose strong enough to eliminate refusals caused real regressions on the isolated Python unit-test coding suite (`5/8 → 2/8..4/8`, with verbosity bloat and attribute hallucinations in `code-lru-ttl`). Why? Because `llama.cpp`'s `--control-vector` applies **unconditional addition** (`res_hc += scale * v`) uniformly across all 4 Hyper-Connection streams on *every* coding token — unlike conditional orthogonal refusal projection (`h <- h - scale * max(0, h·r) * r`) or `sergiogmn`'s **coding-orthogonalized rank-2 weight edit**. Our existing **71 MB LoRA** (small download + hot-toggle) and **29.7 GiB merged GGUF** (full speed) remain the validated production options.
