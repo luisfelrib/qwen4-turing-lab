@@ -1,6 +1,41 @@
-# qwen4-turing-lab
+<div align="center">
 
-**Run `Qwen4-35B-A3B` (+ `20.5B Engram`, 56B total) and any generic GGUF safely on consumer hardware — from 6 GB GTX Turing (`41.8 tok/s`, 256K in VRAM) to 12 GB RTX Ampere+ (`95.7 tok/s` coding avg at 256K, up to `500K` context & `328.7K` real filled tokens with Adaptive MTP + sparse KV offload) and macOS Apple Silicon — with automatic engine selection, ClassLRU VRAM caching, kernel-level OOM protection, a zero-dependency terminal TUI, and a native GNOME Glass Control Center.**
+<img src="docs/assets/banner.svg" alt="qwen4-turing-lab — Universal Guarded Local LLM Lab" width="880" />
+
+<br/><br/>
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-34d399?style=for-the-badge)](LICENSE)
+[![Python 3 Stdlib](https://img.shields.io/badge/Python_3-Zero_Pip_Deps-38bdf8?style=for-the-badge&logo=python&logoColor=white)](scripts/run_safe.py)
+[![Engines](https://img.shields.io/badge/Engines-llama.cpp_%2B_ik__llama.cpp-a78bfa?style=for-the-badge)](docs/RTX_AMPERE_MAINLINE.md)
+[![Context](https://img.shields.io/badge/Context-Up_to_500K-f59e0b?style=for-the-badge)](docs/RTX_AMPERE_MAINLINE.md)
+
+<p>
+  <strong>Run <code>Qwen4-35B-A3B</code> (+ <code>20.5B Engram</code>, 56B total) and any generic GGUF safely on consumer hardware</strong><br/>
+  6 GB GTX Turing (<code>41.8 tok/s</code>) · 12 GB RTX Ampere+ (<code>95.7 tok/s</code> coding @ 256K, <code>500K</code> context) · macOS Apple Silicon<br/>
+  Automatic engine selection · ClassLRU VRAM caching · Kernel OOM guardrails (<code>Swap=0</code>) · Terminal TUI &amp; Glass Control Center
+</p>
+
+<p>
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#local-llm-home-lab-family">Companion Labs</a> ·
+  <a href="#hardware-tracks--highlights">Hardware Tracks</a> ·
+  <a href="#common-architecture--kernel-guardrails">Architecture</a> ·
+  <a href="#documentation-map">Docs</a>
+</p>
+
+</div>
+
+---
+
+## Local LLM Home Lab Family
+
+This repo is part of a modular, zero-duplication open-source trio that shares one XDG weights directory (`~/.local/share/llm-models`):
+
+| Project | Role | Best For |
+| :--- | :--- | :--- |
+| **`qwen4-turing-lab`** *(you are here)* | **Universal GGUF Lab** (`llama.cpp` + `ik_llama.cpp`) | 6 GB GTX Turing (`SM 7.5`), 12–24 GB RTX, macOS Metal, any generic GGUF, `<100 ms` Cybersec LoRA toggle |
+| **[`strata-lab`](https://github.com/luisfelrib/strata-lab)** | **High-Throughput RTX Lab** (`JetBrains Strata` + Slim DFlash2) | Maximum Qwen4 speed on 12–32 GB RTX (`SM >= 8.0`): **`116–177 tok/s`** decode, **`2,318 tok/s`** prefill, **`101 tok/s` @ `328.7K` filled** + Vision ON |
+| **[`local-llm-dock`](https://github.com/luisfelrib/local-llm-dock)** | **Multi-Engine Glass Control Center** (Ubuntu/GNOME Tray) | One configurable top-bar dock to switch between `qwen4-turing-lab`, `strata-lab`, or custom servers (`dock-profile.json`) with exclusive GPU handoff &amp; OpenCode sync |
 
 ---
 

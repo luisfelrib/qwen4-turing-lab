@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 200" width="900" height="200" role="img" aria-label="qwen4-turing-lab banner">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090d1a"/>
+      <stop offset="55%" stop-color="#11182d"/>
+      <stop offset="100%" stop-color="#171433"/>
+    </linearGradient>
+    <radialGradient id="glowL" cx="18%" cy="30%" r="55%">
+      <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#8b5cf6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowR" cx="85%" cy="75%" r="50%">
+      <stop offset="0%" stop-color="#06b6d4" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#06b6d4" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#a78bfa"/>
+      <stop offset="50%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="borderGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.65"/>
+      <stop offset="50%" stop-color="#38bdf8" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.65"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="2" y="2" width="896" height="196" rx="20" fill="url(#bg)" stroke="url(#borderGrad)" stroke-width="1.5"/>
+  <rect x="2" y="2" width="896" height="196" rx="20" fill="url(#glowL)"/>
+  <rect x="2" y="2" width="896" height="196" rx="20" fill="url(#glowR)"/>
+
+  <!-- Subtle grid dots -->
+  <g fill="#94a3b8" fill-opacity="0.10">
+    <circle cx="760" cy="36" r="1.5"/><circle cx="788" cy="36" r="1.5"/><circle cx="816" cy="36" r="1.5"/><circle cx="844" cy="36" r="1.5"/>
+    <circle cx="760" cy="64" r="1.5"/><circle cx="788" cy="64" r="1.5"/><circle cx="816" cy="64" r="1.5"/><circle cx="844" cy="64" r="1.5"/>
+    <circle cx="760" cy="92" r="1.5"/><circle cx="788" cy="92" r="1.5"/><circle cx="816" cy="92" r="1.5"/><circle cx="844" cy="92" r="1.5"/>
+  </g>
+
+  <!-- Emblem: Glass rounded badge + 4-point star -->
+  <rect x="44" y="52" width="96" height="96" rx="24" fill="#131c36" stroke="url(#accent)" stroke-width="2"/>
+  <path d="M92 68 L99 93 L124 100 L99 107 L92 132 L85 107 L60 100 L85 93 Z" fill="url(#accent)"/>
+  <circle cx="115" cy="77" r="3.5" fill="#67e8f9" fill-opacity="0.9"/>
+
+  <!-- Title & Subtitle -->
+  <text x="166" y="94" fill="#f8fafc" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Ubuntu, sans-serif" font-size="40" font-weight="800" letter-spacing="-0.8">qwen4-turing-lab</text>
+  <text x="168" y="126" fill="#cbd5e1" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Ubuntu, sans-serif" font-size="16.5" font-weight="500">Universal Guarded Local LLM Lab · llama.cpp &amp; ik_llama.cpp</text>
+
+  <!-- Feature Pills -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, 'Ubuntu Mono', monospace" font-size="12" font-weight="700">
+    <rect x="168" y="144" width="144" height="26" rx="13" fill="#8b5cf6" fill-opacity="0.16" stroke="#a78bfa" stroke-opacity="0.45"/>
+    <text x="240" y="161" fill="#ddd6fe" text-anchor="middle">6 GB → 24 GB + Mac</text>
+
+    <rect x="322" y="144" width="146" height="26" rx="13" fill="#38bdf8" fill-opacity="0.14" stroke="#38bdf8" stroke-opacity="0.45"/>
+    <text x="395" y="161" fill="#bae6fd" text-anchor="middle">Up to 500K + MTP</text>
+
+    <rect x="478" y="144" width="132" height="26" rx="13" fill="#10b981" fill-opacity="0.14" stroke="#34d399" stroke-opacity="0.45"/>
+    <text x="544" y="161" fill="#a7f3d0" text-anchor="middle">Any GGUF · Swap=0</text>
+
+    <rect x="620" y="144" width="136" height="26" rx="13" fill="#f59e0b" fill-opacity="0.14" stroke="#fbbf24" stroke-opacity="0.45"/>
+    <text x="688" y="161" fill="#fde68a" text-anchor="middle">Cybersec LoRA</text>
+  </g>
+</svg>
