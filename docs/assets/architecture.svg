@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 390" width="900" height="390" role="img" aria-label="qwen4-turing-lab Multi-Hardware Engine Routing and 3-Tier Architecture">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090d1a"/>
+      <stop offset="100%" stop-color="#14132e"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#a78bfa"/>
+      <stop offset="50%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <marker id="arrP" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a78bfa"/>
+    </marker>
+    <marker id="arrG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+  </defs>
+
+  <rect x="2" y="2" width="896" height="386" rx="18" fill="url(#bg)" stroke="#312e81" stroke-width="1.5"/>
+  <text x="28" y="34" fill="#f8fafc" font-family="ui-sans-serif, system-ui, Ubuntu, sans-serif" font-size="16" font-weight="800">QWEN4-TURING-LAB — AUTO ENGINE ROUTING &amp; 3-TIER CLASSLRU ARCHITECTURE</text>
+  <line x1="28" y1="46" x2="872" y2="46" stroke="url(#accent)" stroke-opacity="0.45" stroke-width="1.2"/>
+
+  <!-- Top: run_safe.py hardware router -->
+  <rect x="28" y="60" width="844" height="52" rx="12" fill="#171636" stroke="#8b5cf6" stroke-width="1.6"/>
+  <text x="44" y="82" fill="#ddd6fe" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">HARDWARE-AWARE LAUNCHER (scripts/run_safe.py)</text>
+  <text x="44" y="101" fill="#cbd5e1" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">Live VRAM pre-flight · SM arch check · cgroup v2 MemorySwapMax=0 + choom +900 · OpenCode v2 &amp; local-llm-dock ready</text>
+
+  <!-- 4 Auto-Routed Tracks -->
+  <line x1="130" y1="112" x2="130" y2="136" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#arrP)"/>
+  <line x1="342" y1="112" x2="342" y2="136" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#arrP)"/>
+  <line x1="556" y1="112" x2="556" y2="136" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#arrP)"/>
+  <line x1="768" y1="112" x2="768" y2="136" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#arrP)"/>
+
+  <rect x="28" y="140" width="202" height="74" rx="12" fill="#0f1d38" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="40" y="160" fill="#60a5fa" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700">RTX Ampere+ (SM &gt;= 8.0)</text>
+  <text x="40" y="179" fill="#f8fafc" font-family="ui-sans-serif, sans-serif" font-size="12.5" font-weight="700">mainline llama.cpp</text>
+  <text x="40" y="198" fill="#94a3b8" font-family="ui-sans-serif, sans-serif" font-size="10.5">MTP u32 · --kv-offload-dir</text>
+
+  <rect x="242" y="140" width="202" height="74" rx="12" fill="#1e1538" stroke="#a78bfa" stroke-width="1.5"/>
+  <text x="254" y="160" fill="#c4b5fd" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700">GTX Turing (SM 7.5 · 6 GB)</text>
+  <text x="254" y="179" fill="#f8fafc" font-family="ui-sans-serif, sans-serif" font-size="12.5" font-weight="700">ik_llama.cpp + patch</text>
+  <text x="254" y="198" fill="#94a3b8" font-family="ui-sans-serif, sans-serif" font-size="10.5">-dple · IQ4_NL + -ictk q8</text>
+
+  <rect x="456" y="140" width="202" height="74" rx="12" fill="#102533" stroke="#22d3ee" stroke-width="1.5"/>
+  <text x="468" y="160" fill="#67e8f9" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700">Apple Silicon (macOS)</text>
+  <text x="468" y="179" fill="#f8fafc" font-family="ui-sans-serif, sans-serif" font-size="12.5" font-weight="700">llama.cpp + Metal</text>
+  <text x="468" y="198" fill="#94a3b8" font-family="ui-sans-serif, sans-serif" font-size="10.5">Unified working set + mmap</text>
+
+  <rect x="670" y="140" width="202" height="74" rx="12" fill="#0d2624" stroke="#10b981" stroke-width="1.5"/>
+  <text x="682" y="160" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700">Any Other GGUF</text>
+  <text x="682" y="179" fill="#f8fafc" font-family="ui-sans-serif, sans-serif" font-size="12.5" font-weight="700">Auto Generic Mode</text>
+  <text x="682" y="198" fill="#94a3b8" font-family="ui-sans-serif, sans-serif" font-size="10.5">Zero Qwen4 flags · -ngl 99</text>
+
+  <!-- 3-Tier Memory Stack -->
+  <line x1="450" y1="214" x2="450" y2="232" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrG)"/>
+
+  <rect x="28" y="236" width="844" height="44" rx="11" fill="#15203b" stroke="#60a5fa" stroke-width="1.5"/>
+  <text x="44" y="263" fill="#93c5fd" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">TIER 1 · VRAM</text>
+  <text x="172" y="263" fill="#e2e8f0" font-family="ui-sans-serif, sans-serif" font-size="12">30x DeltaNet + 10x QSA + Shared Experts + KV/Indexer + Dynamic ClassLRU Hot Experts + Optional Vision / MTP</text>
+
+  <rect x="28" y="288" width="844" height="40" rx="11" fill="#131c31" stroke="#a78bfa" stroke-width="1.4"/>
+  <text x="44" y="313" fill="#c4b5fd" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">TIER 2 · RAM</text>
+  <text x="172" y="313" fill="#cbd5e1" font-family="ui-sans-serif, sans-serif" font-size="12">256 Routed MoE Experts via lazy mmap (--moe-cache-cpu-share 0.92 avoids PCIe trap) + Optional --kv-offload-dir</text>
+
+  <rect x="28" y="336" width="844" height="38" rx="11" fill="#0b2220" stroke="#10b981" stroke-width="1.4"/>
+  <text x="44" y="360" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">TIER 3 · NVMe</text>
+  <text x="172" y="360" fill="#cbd5e1" font-family="ui-sans-serif, sans-serif" font-size="12">20.5B Engram Table (10.7 GiB IQ4_NL, ~16 rows/tok, 0 GiB pinned) · Shared via ~/.local/share/llm-models</text>
+</svg>

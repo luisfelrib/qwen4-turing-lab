@@ -1,6 +1,36 @@
 # Qwen4-35B-A3B Architecture & Memory-Bandwidth Physics
 
-This document explains, in direct engineering terms, **what makes `Qwen4-35B-A3B` architecturally unique** and **where real speed gains come from** on consumer hardware (6–12 GB GPUs + 32 GB DDR4 + NVMe).
+This document explains, in direct engineering terms, **what makes `Qwen4-35B-A3B` architecturally unique**, how `qwen4-turing-lab` routes across hardware tracks, and **where real speed gains come from** on consumer hardware (6–24 GB GPUs + 32 GB DDR4 + NVMe + Apple Silicon).
+
+<p align="center">
+  <img src="assets/architecture.svg" alt="qwen4-turing-lab multi-hardware auto engine routing and 3-tier ClassLRU architecture" width="880" />
+</p>
+
+---
+
+## 0. System & Repository Architecture (Mermaid)
+
+```mermaid
+flowchart TB
+    USER["User / Coding Agent<br/>OpenCode v2 · Web UI · chat_tui.py · Tray"] --> LAUNCH["scripts/run_safe.py<br/>VRAM Pre-flight + cgroup v2 (Swap=0) + choom +900"]
+    DOCK["local-llm-dock<br/>(Multi-Engine GNOME Tray)"] -.->|"dock-profile.json"| LAUNCH
+
+    LAUNCH -->|"RTX Ampere+ (SM >= 8.0)"| MAIN["mainline llama.cpp<br/>-ub 2048 · MTP u=32 · --kv-offload-dir"]
+    LAUNCH -->|"GTX Turing (SM 7.5 · 6 GB)"| IK["ik_llama.cpp + SM75 patch<br/>-dple -dexp · IQ4_NL + -ictk q8_0"]
+    LAUNCH -->|"macOS Apple Silicon"| METAL["mainline llama.cpp (Metal)<br/>Unified Working Set + Lazy mmap"]
+    LAUNCH -->|"Non-Qwen4 GGUF"| GEN["Auto Generic Mode<br/>Zero Qwen4 Flags · -ngl 99"]
+
+    subgraph TIERS["3-Tier Memory Hierarchy (Qwen4-35B-A3B)"]
+        T1["Tier 1 · VRAM (GDDR6 / Metal)<br/>30x DeltaNet + 10x QSA + ClassLRU Hot Experts + Optional Vision/MTP"]
+        T2["Tier 2 · Host RAM (DDR4, Swap=0)<br/>256 MoE Experts (--moe-cache-cpu-share 0.92) + Optional Sparse KV"]
+        T3["Tier 3 · NVMe SSD (Zero Duplication)<br/>20.5B Engram (10.7 GiB IQ4_NL) via ~/.local/share/llm-models"]
+    end
+
+    MAIN --> T1
+    IK --> T1
+    T1 <-->|"ClassLRU promotions · 92% miss on DDR4"| T2
+    T2 <-->|"Sparse ~16 rows/tok (~KB/tok)"| T3
+```
 
 ---
 
@@ -36,7 +66,7 @@ Theoretical max tok/s ≈ Memory Bandwidth (GB/s) ÷ Bytes Read per Token (GB)
 
 That is why `Qwen4-35B-A3B` flies compared to a dense 35B model:
 - **Dense 35B at 4-bit:** must read **~18–20 GB per token**. On DDR4 (~25–40 GB/s), that yields ~2 tok/s.
-- **35B-A3B (MoE) at 4-bit:** reads only **~3B active parameters ≈ ~0.51–1.6 GB per token** (`510 MiB` of routed experts in `UD-IQ4_XS`). On DDR4 that jumps to **~23–33 tok/s**, and once hot experts hit GDDR6 (336–360 GB/s) via dynamic **ClassLRU VRAM caching** (+ **Adaptive MTP** on Ampere+), throughput reaches **41.8 tok/s on 6 GB Turing** and **67–91.6 tok/s on 12 GB Ampere**!
+- **35B-A3B (MoE) at 4-bit:** reads only **~3B active parameters ≈ ~0.51–1.6 GB per token** (`510 MiB` of routed experts in `UD-IQ4_XS`). On DDR4 that jumps to **~23–33 tok/s**, and once hot experts hit GDDR6 (336–360 GB/s) via dynamic **ClassLRU VRAM caching** (+ **Adaptive MTP `u=32`** & **`--kv-offload-dir`** on Ampere+), throughput reaches **41.8 tok/s on 6 GB Turing** and **68–96 tok/s (`95.7 tok/s` 256K coding avg, up to `500K` / `328.7K` real filled) on 12 GB Ampere**!
 
 ---
 

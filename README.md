@@ -88,7 +88,11 @@ Need disk space? `make list-models` shows downloaded models; `make clean-models 
 
 ## Common Architecture & Kernel Guardrails
 
-`Qwen4-35B-A3B` fits safely on 6–12 GB GPUs + 32 GB RAM by splitting tensors across three memory tiers according to access pattern ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
+<p align="center">
+  <img src="docs/assets/architecture.svg" alt="qwen4-turing-lab multi-hardware engine routing and 3-tier ClassLRU architecture" width="880" />
+</p>
+
+`Qwen4-35B-A3B` fits safely on 6–12 GB GPUs + 32 GB RAM by splitting tensors across three memory tiers according to access pattern ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — includes full Mermaid flowcharts & bandwidth physics):
 
 ```text
 TIER 1 — GPU VRAM (GDDR6 / Metal)   : 30x Gated DeltaNet (fixed state) + 10x QSA + shared experts + KV + dynamic ClassLRU hot experts
