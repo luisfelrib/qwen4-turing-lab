@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "id": "qwen4-llamacpp",
+  "name": "Qwen4 · llama.cpp",
+  "subtitle": "Adaptive MTP + Sparse KV + Cybersec LoRA",
+  "repo_url": "https://github.com/luisfelrib/qwen4-turing-lab",
+  "accent": "#9b7bff",
+  "host": "127.0.0.1",
+  "port": 8080,
+  "health_url": "http://127.0.0.1:{port}/health",
+  "models_url": "http://127.0.0.1:{port}/v1/models",
+  "api_base_url": "http://127.0.0.1:{port}/v1",
+  "web_url": "http://127.0.0.1:{port}",
+  "start_cmd": [
+    "python3",
+    "scripts/run_safe.py",
+    "--mode",
+    "server",
+    "--port",
+    "{port}",
+    "--strict-port",
+    "--ctx",
+    "{ctx}",
+    "--vision",
+    "{vision}",
+    "--cyber-mode",
+    "{cyber}"
+  ],
+  "default_ctx": 131072,
+  "presets": [
+    {
+      "id": "32k",
+      "label": "32K",
+      "ctx": 32768,
+      "speed_hint": "~62-85 t/s",
+      "note": "F16 KV · Max LRU"
+    },
+    {
+      "id": "128k",
+      "label": "128K",
+      "ctx": 131072,
+      "speed_hint": "~68-93 t/s",
+      "note": "Q8 VRAM + MTP u32"
+    },
+    {
+      "id": "256k",
+      "label": "256K",
+      "ctx": 262144,
+      "speed_hint": "~69-96 t/s",
+      "note": "Q8 RAM Offload + MTP"
+    },
+    {
+      "id": "500k",
+      "label": "500K",
+      "ctx": 512000,
+      "speed_hint": "~62-84 t/s",
+      "note": "Q8 RAM · 328K Filled"
+    }
+  ],
+  "toggles": [
+    {
+      "key": "vision",
+      "label": "Vision (Images)",
+      "description": "mmproj-BF16.gguf on GPU alongside MTP",
+      "default": false,
+      "on_value": "auto",
+      "off_value": "off",
+      "sync_opencode_vision": true
+    },
+    {
+      "key": "cyber",
+      "label": "Cybersec Mode",
+      "description": "AppSec / Red-team (merged IQ4_XS or 71 MB LoRA)",
+      "default": false,
+      "on_value": "on",
+      "off_value": "off",
+      "sync_opencode_vision": false
+    }
+  ],
+  "opencode": {
+    "enabled": true,
+    "provider_key": "local-llm",
+    "model_id": "qwen4-35b-a3b",
+    "fallback_model_id": "qwen4-35b-a3b",
+    "output_limit": 32768
+  }
+}

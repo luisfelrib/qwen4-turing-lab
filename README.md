@@ -24,7 +24,7 @@ make download REPO=unsloth/Qwen3.5-9B-GGUF FILE=Qwen3.5-9B-Q4_K_M.gguf
 make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
 ```
 
-Need disk space? `make list-models` shows downloaded models; `make clean-models NAME=UD-IQ4_XS` removes a folder with confirmation.
+Need disk space? `make list-models` shows downloaded models; `make clean-models NAME=UD-IQ4_XS` removes a folder with confirmation. `make setup` / `make config` also supports a shared XDG model folder (`~/.local/share/llm-models`) to reuse GGUFs, Engram, and `mmproj` with sibling labs like **[strata-lab](https://github.com/luisfelrib/strata-lab)** and plug into **[local-llm-dock](https://github.com/luisfelrib/local-llm-dock)** via `dock-profile.json`.
 
 ---
 

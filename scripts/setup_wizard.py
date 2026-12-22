@@ -44,6 +44,7 @@ from doctor import (  # noqa: E402
     estimate_quant,
     save_hardware_profile,
 )
+import model_storage as ms  # noqa: E402
 import platform_utils as pu  # noqa: E402
 
 C_RESET = "\033[0m"
@@ -823,11 +824,14 @@ def run_build_step(cuda_arch: str, stepper_block: str = "") -> bool:
     return True
 
 
-def run_download_step(quant: str, stepper_block: str = "") -> bool:
+def run_download_step(quant: str, stepper_block: str = "", models_root: Optional[Path] = None) -> bool:
     if not Path(".venv/bin/hf").exists():
         print(f"  {C_DIM}Preparando .venv isolado com huggingface_hub...{C_RESET}")
         subprocess.call([sys.executable, "-m", "venv", ".venv"])
         subprocess.call([".venv/bin/pip", "install", "-q", "-U", "huggingface_hub"])
+
+    target_root = models_root or Path("models")
+    target_root.mkdir(parents=True, exist_ok=True)
 
     if sys.stdout.isatty():
         clear_screen_if_tty()
@@ -837,10 +841,10 @@ def run_download_step(quant: str, stepper_block: str = "") -> bool:
 
     print(
         render_panel(
-            f"Passo 5 — Baixando {quant} + Engram (Hugging Face)",
+            f"Baixando {quant} + Engram (Hugging Face)",
             [
                 f"{C_CYAN}Origem :{C_RESET} unsloth/Qwen4-35B-A3B-GGUF ({quant}/*)",
-                f"{C_CYAN}Destino:{C_RESET} models/{quant}/ (ignorado pelo Git)",
+                f"{C_CYAN}Destino:{C_RESET} {target_root}/{quant}/ (compartilhado / ignorado pelo Git)",
                 f"{C_DIM}A barra de progresso nativa do Hugging Face aparecera abaixo (pode retomar se interromper).{C_RESET}",
             ],
             border_color=C_CYAN,
@@ -856,7 +860,7 @@ def run_download_step(quant: str, stepper_block: str = "") -> bool:
             "--include",
             f"{quant}/*",
             "--local-dir",
-            "models/",
+            str(target_root),
         ]
     )
     if rc != 0:
@@ -871,6 +875,10 @@ def run_download_step(quant: str, stepper_block: str = "") -> bool:
             )
         )
         return False
+    if target_root.resolve() != Path("models").resolve():
+        ms.sync_repo_model_links(Path("models"), target_root)
+    else:
+        ms.hardlink_identical_engram(target_root)
     return True
 
 
@@ -878,6 +886,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Wizard TUI interativo do qwen4-turing-lab")
     parser.add_argument("--config-only", action="store_true", help="Apenas altera quant, contexto e folga de RAM")
     parser.add_argument("--rebuild-only", action="store_true", help="Recompila o engine para a GPU atual sem mexer em modelos/perfil")
+    parser.add_argument("--models-dir", default="", help="Pasta compartilhada de modelos (ex.: ~/.local/share/llm-models ou 'local')")
     args = parser.parse_args()
 
     existing = load_existing_profile()
@@ -905,7 +914,7 @@ def main() -> int:
         print(f"{C_GREEN}[OK] {eng_target} recompilado com sucesso (target={target_arch}).{C_RESET}")
         return 0
 
-    steps = ["Hardware", "Quant", "Contexto", "RAM"] if args.config_only else ["Hardware", "Quant", "Contexto", "RAM", "Instalar"]
+    steps = ["Hardware", "Quant", "Contexto", "RAM", "Modelos"] if args.config_only else ["Hardware", "Quant", "Contexto", "RAM", "Modelos", "Instalar"]
 
     try:
         # ── Passo 1: Hardware ──────────────────────────────────────────────
@@ -1036,12 +1045,64 @@ def main() -> int:
             )
         )
 
+        # ── Passo 5: Pasta Compartilhada de Modelos ───────────────────────
+        cur_shared = ms.resolve_shared_models_dir()
+        default_shared = ms.get_default_shared_dir()
+        chosen_shared_dir: Optional[Path] = cur_shared
+
+        if args.models_dir.strip():
+            if args.models_dir.strip().lower() == "local":
+                chosen_shared_dir = None
+            else:
+                chosen_shared_dir = Path(args.models_dir.strip()).expanduser().resolve()
+            ms.save_storage_config(chosen_shared_dir)
+        else:
+            storage_opts: List[Tuple[str, str]] = []
+            default_st_idx = 0
+            if cur_shared is not None and cur_shared != default_shared:
+                storage_opts.append(
+                    ("current", f"Manter pasta compartilhada atual: {cur_shared} [{C_YELLOW}Atual{C_RESET}]")
+                )
+            shared_tag = f"[{C_YELLOW}Atual{C_RESET} · {C_GREEN}Rec.{C_RESET}]" if cur_shared == default_shared else f"[{C_GREEN}Rec.{C_RESET}]"
+            storage_opts.append(
+                ("default_shared", f"Pasta compartilhada padrao ({default_shared}) {shared_tag} — compartilha pesos entre labs sem duplicar")
+            )
+            storage_opts.append(("custom", "Informar outra pasta existente (ex.: SSD secundario / pasta de modelos)"))
+            local_tag = f" [{C_YELLOW}Atual{C_RESET}]" if (cur_shared is None and ms.load_storage_config().get("mode") == "local") else ""
+            storage_opts.append(("local", f"Manter local apenas neste repo (./models){local_tag}"))
+
+            st_choice = tui_select(
+                "Passo 5 — Pasta de Modelos (Compartilhada vs. Local)",
+                storage_opts,
+                default_idx=default_st_idx,
+                subtitle_lines=[
+                    f"{C_DIM}Compartilhar em ~/.local/share/llm-models evita duplicar 10-30 GB entre qwen4-turing-lab, strata-lab e outros.{C_RESET}",
+                    f"{C_DIM}Symlinks automaticos em ./models/ mantem 100% compatibilidade com todos os comandos e Git limpo.{C_RESET}",
+                ],
+                header_block=render_stepper(steps, 4),
+            )
+            if st_choice == "current":
+                chosen_shared_dir = cur_shared
+            elif st_choice == "default_shared":
+                chosen_shared_dir = default_shared
+            elif st_choice == "custom":
+                raw_dir = input(f"\n  {C_CYAN}Caminho da pasta compartilhada de modelos [{default_shared}]: {C_RESET}").strip()
+                chosen_shared_dir = Path(raw_dir).expanduser().resolve() if raw_dir else default_shared
+            else:
+                chosen_shared_dir = None
+            ms.save_storage_config(chosen_shared_dir)
+
+        if chosen_shared_dir is not None:
+            ms.sync_repo_model_links(Path("models"), chosen_shared_dir)
+        active_models_root = chosen_shared_dir or Path("models")
+
         # Salva perfil atualizado
         profile = dict(base_profile)
         profile["generated_at_utc"] = datetime.now(timezone.utc).isoformat()
         profile["recommended_quant"] = chosen_quant
         profile["recommended_ctx"] = chosen_ctx
         profile["ram_headroom_gb"] = chosen_ram_headroom
+        profile["models_dir"] = str(active_models_root)
         profile["configured_by_user"] = True
         save_hardware_profile(profile, PROFILE_PATH)
 
@@ -1057,6 +1118,7 @@ def main() -> int:
                         f"{C_GREEN}✓{C_RESET} Contexto : {C_BOLD}{chosen_ctx:,}{C_RESET}",
                         f"{C_GREEN}✓{C_RESET} Folga RAM: {C_BOLD}{chosen_ram_headroom:.0f} GB{C_RESET}"
                         + ("" if pu.is_macos() else " (cgroup v2, Swap=0)"),
+                        f"{C_GREEN}✓{C_RESET} Modelos  : {C_BOLD}{active_models_root}{C_RESET}",
                         "",
                         f"{C_DIM}Rode `make cli`, `make web` ou `make full` para usar agora.{C_RESET}",
                     ],
@@ -1065,7 +1127,7 @@ def main() -> int:
             )
             return 0
 
-        # ── Passo 5: Build & Download ──────────────────────────────────────
+        # ── Passo 6: Build & Download ──────────────────────────────────────
         from run_safe import detect_built_cuda_arch  # noqa: E402
 
         cuda_arch_str = profile["recommended_cuda_arch"]
@@ -1121,18 +1183,18 @@ def main() -> int:
             ]
 
         sync_choice = tui_select(
-            "Passo 5 — Preparar Engine & Modelo",
+            "Passo 6 — Preparar Engine & Modelo",
             sync_opts,
             default_idx=0,
             subtitle_lines=sync_status,
-            header_block=render_stepper(steps, 4),
+            header_block=render_stepper(steps, 5),
         )
 
         if sync_choice in ("all", "build_only", "rebuild"):
-            if not run_build_step(profile["recommended_cuda_arch"], stepper_block=render_stepper(steps, 4)):
+            if not run_build_step(profile["recommended_cuda_arch"], stepper_block=render_stepper(steps, 5)):
                 return 1
         if sync_choice in ("all", "download"):
-            if not run_download_step(chosen_quant, stepper_block=render_stepper(steps, 4)):
+            if not run_download_step(chosen_quant, stepper_block=render_stepper(steps, 5), models_root=active_models_root):
                 return 1
 
         clear_screen_if_tty()
