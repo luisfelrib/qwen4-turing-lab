@@ -100,11 +100,11 @@ def http_json(
 
 def resolve_default_base_url() -> str:
     prof_path = Path("results/.hardware_profile.json")
-    port = 8080
+    port = 19240
     if prof_path.exists():
         try:
             prof = json.loads(prof_path.read_text(encoding="utf-8"))
-            port = int(prof.get("preferred_port", 8080) or 8080)
+            port = int(prof.get("preferred_port", 19240) or 19240)
         except Exception:
             pass
     return f"http://127.0.0.1:{port}"

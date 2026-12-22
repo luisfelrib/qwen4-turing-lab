@@ -104,7 +104,7 @@ Every launcher command enforces four safety layers out of the box:
 1. **Kernel OOM protection (Linux):** rootless `systemd-run --user --scope` (`MemoryMax`, `MemorySwapMax=0`) + `choom -n +900` so your desktop/terminal never freezes or dies.
 2. **Live VRAM pre-flight & display reserve:** measures live free VRAM (`nvidia-smi`), blocks unsafe combinations before launch, and keeps `~1.0 GB` free for monitor/browser.
 3. **PCIe-aware ClassLRU (`--moe-cache-cpu-share 0.92`):** keeps hot experts in GDDR6 while running 92% of cache misses on local DDR4 instead of saturating PCIe 3.0/4.0.
-4. **Auto port fallback:** automatically moves from `8080` to the next free port if Docker/Node/dev tools occupy it.
+4. **Auto port fallback:** defaults to high non-conflicting port `19240` and automatically moves to the next free port if another service occupies it.
 
 ---
 
@@ -126,7 +126,7 @@ Install the lightweight native GTK3 top-bar tray (`sudo apt install -y gir1.2-ay
 ### 2. Terminal Chat TUI (`make cli`) & OpenCode v2 (`make server`)
 
 - **`make cli` (alias `make chat`):** zero-dependency streaming terminal chat with live `tok/s`, context `%`, VRAM, RAM, `LLM mmap`, and tabbed `/config` (see the real 256K TUI session GIF in [docs/GTX_TURING_IK_LLAMA.md](docs/GTX_TURING_IK_LLAMA.md)).
-- **OpenCode / Coding Agents (`make server` / `make server-big`):** exposes `http://127.0.0.1:8080/v1` with `--jinja` (verified multi-turn `tool_calls`) and `--alias qwen4-35b-a3b`. Copy [opencode.example.json](opencode.example.json) to `~/.config/opencode/opencode.json` (native OpenCode v2 `providers` schema, `limit.output: 32768`, `reasoningField: "reasoning_content"`, `high`/`low`/`xhigh`/`off` variants, and strict zero-cloud `policies`). Pairs cleanly with **OpenCode**, **Pi**, **Crush**, **Aider**, or **Kilo Code**.
+- **OpenCode / Coding Agents (`make server` / `make server-big`):** exposes `http://127.0.0.1:19240/v1` with `--jinja` (verified multi-turn `tool_calls`) and `--alias qwen4-35b-a3b`. Copy [opencode.example.json](opencode.example.json) to `~/.config/opencode/opencode.json` (native OpenCode v2 `providers` schema, `limit.output: 32768`, `reasoningField: "reasoning_content"`, `high`/`low`/`xhigh`/`off` variants, and strict zero-cloud `policies`). Pairs cleanly with **OpenCode**, **Pi**, **Crush**, **Aider**, or **Kilo Code**.
 
 ---
 

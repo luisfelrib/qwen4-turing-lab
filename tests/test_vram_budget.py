@@ -158,7 +158,7 @@ class TestVramBudgetSlice1(unittest.TestCase):
             model_path=model,
             mode="server",
             host="127.0.0.1",
-            port=8080,
+            port=19240,
             gpu=gpu,
             cpu=_make_cpu(),
             ngl=int(budget["ngl"]),
@@ -196,7 +196,7 @@ class TestVramBudgetSlice1(unittest.TestCase):
             model_path=model,
             mode="server",
             host="127.0.0.1",
-            port=8080,
+            port=19240,
             gpu=gpu,
             cpu=_make_cpu(),
             ngl=int(budget["ngl"]),
@@ -598,7 +598,7 @@ class TestSlice2ArchAndUi(unittest.TestCase):
             model_path=model,
             mode="server",
             host="127.0.0.1",
-            port=8080,
+            port=19240,
             gpu=gpu_ampere,
             cpu=_make_cpu(),
             ngl=99,
@@ -701,7 +701,7 @@ class TestSlice2ArchAndUi(unittest.TestCase):
                 model_path=qwen_model,
                 mode="server",
                 host="127.0.0.1",
-                port=8080,
+                port=19240,
                 gpu=gpu_12gb,
                 cpu=_make_cpu(),
                 ngl=99,
@@ -727,7 +727,7 @@ class TestSlice2ArchAndUi(unittest.TestCase):
                 model_path=qwen_model,
                 mode="server",
                 host="127.0.0.1",
-                port=8080,
+                port=19240,
                 gpu=gpu_6gb,
                 cpu=_make_cpu(),
                 ngl=99,
@@ -773,7 +773,7 @@ class TestSlice2ArchAndUi(unittest.TestCase):
                     {
                         "provider": {
                             "qwen4-local": {
-                                "options": {"baseURL": "http://127.0.0.1:8080/v1"},
+                                "options": {"baseURL": "http://127.0.0.1:19240/v1"},
                                 "models": {"qwen4-35b-a3b": {"limit": {"context": 65536, "output": 8192}}},
                             }
                         }
@@ -781,7 +781,7 @@ class TestSlice2ArchAndUi(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            tray_app.sync_opencode_context(131072, 8080, config_path=cfg_v1)
+            tray_app.sync_opencode_context(131072, 19240, config_path=cfg_v1)
             out_v1 = json.loads(cfg_v1.read_text(encoding="utf-8"))
             self.assertEqual(out_v1["provider"]["qwen4-local"]["models"]["qwen4-35b-a3b"]["limit"]["context"], 131072)
 
@@ -886,7 +886,7 @@ class TestSlice2ArchAndUi(unittest.TestCase):
                 model_path=stock,
                 mode="server",
                 host="127.0.0.1",
-                port=8080,
+                port=19240,
                 gpu=gpu_12gb,
                 cpu=_make_cpu(),
                 ngl=99,
@@ -924,7 +924,7 @@ class TestSlice2ArchAndUi(unittest.TestCase):
                 model_path=stock,
                 mode="server",
                 host="127.0.0.1",
-                port=8080,
+                port=19240,
                 gpu=gpu_12gb,
                 cpu=_make_cpu(),
                 ngl=99,
@@ -1091,7 +1091,7 @@ class TestSlice2ArchAndUi(unittest.TestCase):
             model_path=qwen,
             mode="server",
             host="127.0.0.1",
-            port=8080,
+            port=19240,
             gpu=gpu_12gb,
             cpu=_make_cpu(),
             ngl=99,

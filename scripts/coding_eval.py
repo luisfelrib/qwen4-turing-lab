@@ -953,7 +953,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Benchmark deterministico de coding (execucao real) + curva de contexto cheio"
     )
-    parser.add_argument("--api-url", default="http://127.0.0.1:8080/v1/chat/completions")
+    parser.add_argument("--api-url", default="http://127.0.0.1:19240/v1/chat/completions")
     parser.add_argument("--model", default="qwen4-35b-a3b")
     parser.add_argument("--mode", choices=["coding", "context-curve", "all"], default="coding")
     parser.add_argument(

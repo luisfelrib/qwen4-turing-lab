@@ -2270,7 +2270,7 @@ def run_tray(
             self._last_block_reason: str = ""
 
             prof = load_profile()
-            self.port: int = int(prof.get("preferred_port", 8080) or 8080)
+            self.port: int = int(prof.get("preferred_port", 19240) or 19240)
             self.ctx: int = int(prof.get("recommended_ctx", 131072) or 131072)
 
             self.panel = GlassControlPanel(self)
@@ -3027,7 +3027,7 @@ def run_tray(
     if screenshot_path:
         class _ShotCtrl:
             def __init__(self) -> None:
-                self.port = 8080
+                self.port = 19240
                 self.ctx = screenshot_ctx
                 self.state = "on"
                 self.vision_available = True
@@ -3065,7 +3065,7 @@ def run_tray(
         panel.update_view(
             "on",
             screenshot_ctx,
-            8080,
+            19240,
             vram_u,
             vram_t,
             6.2,

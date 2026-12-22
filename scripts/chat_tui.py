@@ -473,7 +473,7 @@ def interactive_config_menu(
     ]
     think_idx = 1 if current_think else 0
 
-    port_raw = [("8080", "8080 (padrao)"), ("8088", "8088 (alternativa dev)"), ("11435", "11435 (estilo Ollama)")]
+    port_raw = [("19240", "19240 (padrao)"), ("19241", "19241 (alternativa 1)"), ("19242", "19242 (alternativa 2)")]
     port_opts = []
     port_idx = 0
     for idx, (val, desc) in enumerate(port_raw):
@@ -584,18 +584,18 @@ def main() -> int:
     parser.add_argument("--model", default="", help="Vazio = usa quant salvo no perfil")
     parser.add_argument("--ctx", type=int, default=0, help="0 = usa o contexto salvo no perfil")
     parser.add_argument("--kv-profile", default="", help="Vazio = usa o perfil KV salvo ou auto")
-    parser.add_argument("--port", type=int, default=0, help="0 = porta do perfil (8080) ou proxima livre")
+    parser.add_argument("--port", type=int, default=0, help="0 = porta do perfil (19240) ou proxima livre")
     args = parser.parse_args()
 
     saved_prof = load_saved_profile()
-    active_port = args.port if args.port > 0 else int(saved_prof.get("preferred_port", 8080) or 8080)
+    active_port = args.port if args.port > 0 else int(saved_prof.get("preferred_port", 19240) or 19240)
     base_url = args.url.rstrip("/") if args.url else f"http://127.0.0.1:{active_port}"
     opener = make_opener(base_url)
     spawned_proc: Optional[subprocess.Popen] = None
     effective_ctx = args.ctx
 
     # Verifica se ja existe um llama-server NOSSO na porta; se a porta estiver ocupada por
-    # outro app (ex: Docker/Node/Java na 8080), pula automaticamente para a proxima porta livre!
+    # outro servico, pula automaticamente para a proxima porta livre!
     server_up = is_our_llama_server(opener, base_url)
     if not server_up and args.ensure_server:
         if (not args.url) and (not is_port_free(active_port)):

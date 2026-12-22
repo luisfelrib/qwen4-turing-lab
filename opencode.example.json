@@ -26,7 +26,7 @@
       "package": "aisdk:@ai-sdk/openai-compatible",
       "name": "Qwen4 Local (turing-lab)",
       "settings": {
-        "baseURL": "http://127.0.0.1:8080/v1",
+        "baseURL": "http://127.0.0.1:19240/v1",
         "apiKey": "local",
         "timeout": false,
         "headerTimeout": 600000,

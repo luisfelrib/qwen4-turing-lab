@@ -129,7 +129,7 @@ def evaluate_response(case: Dict[str, Any], response: str) -> Tuple[bool, str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Avalia qualidade e degradacao de contexto longo do modelo local")
-    parser.add_argument("--api-url", default="http://127.0.0.1:8080/v1/chat/completions")
+    parser.add_argument("--api-url", default="http://127.0.0.1:19240/v1/chat/completions")
     parser.add_argument("--model", default="qwen4-35b-a3b")
     parser.add_argument("--suite", default="eval/prompts.json")
     parser.add_argument("--mode", choices=["short", "long", "all"], default="short")

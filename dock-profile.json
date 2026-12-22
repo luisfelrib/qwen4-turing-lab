@@ -6,7 +6,7 @@
   "repo_url": "https://github.com/luisfelrib/qwen4-turing-lab",
   "accent": "#9b7bff",
   "host": "127.0.0.1",
-  "port": 8080,
+  "port": 19240,
   "health_url": "http://127.0.0.1:{port}/health",
   "models_url": "http://127.0.0.1:{port}/v1/models",
   "api_base_url": "http://127.0.0.1:{port}/v1",

@@ -1485,7 +1485,7 @@ def main() -> int:
     parser.add_argument("--bin", dest="explicit_bin", default=None, help="Caminho explicito do binario")
     parser.add_argument("--engine", choices=["auto", "ik_llama.cpp", "llama.cpp"], default="auto")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=0, help="0 = usa porta do perfil (padrao 8080) ou proxima livre")
+    parser.add_argument("--port", type=int, default=0, help="0 = usa porta do perfil (padrao 19240) ou proxima livre")
     parser.add_argument("--strict-port", action="store_true", help="Falha se a porta solicitada estiver ocupada em vez de alternar para outra")
     parser.add_argument("--open-browser", action="store_true", help="Abre a interface Web na porta real assim que o servidor subir")
     parser.add_argument("--ctx", type=int, default=0, help="Sobrescreve contexto salvo no perfil")
@@ -1767,7 +1767,7 @@ def main() -> int:
             errors.append(msg)
 
     # Resolve porta: perfil/CLI -> se ocupada por outro processo, pega a proxima livre (ou bloqueia com --strict-port)
-    requested_port = args.port if args.port > 0 else int(saved_profile.get("preferred_port", 8080) or 8080)
+    requested_port = args.port if args.port > 0 else int(saved_profile.get("preferred_port", 19240) or 19240)
     effective_port = requested_port
     if args.mode == "server" and (not args.dry_run) and (not is_port_free(requested_port, args.host)):
         # Breve tolerancia (ate 3s) caso o servidor anterior ainda esteja liberando a porta no shutdown

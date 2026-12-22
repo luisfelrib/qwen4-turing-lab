@@ -12,7 +12,7 @@ MTP ?= auto
 ENGINE ?= auto
 PORT ?= 0
 LABEL ?= baseline-ik-llama
-API_URL ?= http://127.0.0.1:8080/v1/chat/completions
+API_URL ?= http://127.0.0.1:19240/v1/chat/completions
 BASE_URL ?=
 QUALITY_MODE ?= short
 LONG_TOKENS ?= 16384
@@ -51,7 +51,7 @@ help:
 	@echo "  make fast-ctx          Chat TUI direto em 32k com ClassLRU maximo (~40-41 tok/s)"
 	@echo "  make web               Sobe o servidor seguro e abre a interface Web no navegador"
 	@echo "  make full              Sobe o servidor + abre Web no navegador + Chat TUI no terminal"
-	@echo "  make server            Sobe apenas a API local OpenAI-compatible (127.0.0.1:8080, ideal p/ OpenCode)"
+	@echo "  make server            Sobe apenas a API local OpenAI-compatible (127.0.0.1:19240, ideal p/ OpenCode)"
 	@echo "  make server-big        Sobe a API local em 256k (auto --kv-offload-dir em Ampere+ ou IQ4_NL em 6 GB)"
 	@echo "  make server-500k       Sobe a API local em 500k (512000 ctx, --kv-offload-dir + MTP em Ampere+ 12 GB+)"
 	@echo "  make tray              Abre o icone ON/OFF na barra superior (Ubuntu/GNOME, perto do Wi-Fi)"
